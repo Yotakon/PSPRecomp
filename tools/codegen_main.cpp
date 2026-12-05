@@ -920,6 +920,7 @@ struct GeneratedFunctionInput {
     std::uint32_t unit_span_bytes{};
     const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids{};
     const std::set<std::uint32_t> *import_stubs{};
+    const std::set<std::uint32_t> *unit_buckets{};  // unidades realmente emitidas
 };
 
 std::string emit_function_source(const GeneratedFunctionInput &function,
@@ -1084,10 +1085,15 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                         }
                         // Otherwise run the callee inline and resume locally only
                         // if it came back to our return address.
-                        const bool direct_unit = function.unit_span_bytes != 0u &&
-                            target >= function.executable_base;
-                        const std::uint32_t target_unit = direct_unit
+                        const std::uint32_t target_unit = function.unit_span_bytes != 0u &&
+                                target >= function.executable_base
                             ? (target - function.executable_base) / function.unit_span_bytes : 0u;
+                        // Solo encadenar si esa unidad existe: los destinos en
+                        // ventanas de overlay caen en cubetas que no se emiten.
+                        const bool direct_unit = function.unit_span_bytes != 0u &&
+                            target >= function.executable_base &&
+                            (function.unit_buckets == nullptr ||
+                             function.unit_buckets->contains(target_unit));
                         if (!direct_unit)
                             body << "    ctx.pc = " << psprecomp::hex32(target) << "u;\n";
                         if (function.entry_labels.contains(return_pc)) {
@@ -1537,6 +1543,9 @@ int generate_auto(const std::filesystem::path &elf_path,
     units_header << "} // namespace psprecomp\n";
     (void)write_text_if_changed(units_header_path, units_header.str());
 
+    std::set<std::uint32_t> unit_buckets;
+    for (const auto &u : units) unit_buckets.insert(u.bucket);
+
     std::set<std::filesystem::path> expected_cpp;
     std::size_t rewritten_units = 0u;
     std::size_t registered_entries = 0u;
@@ -1556,6 +1565,7 @@ int generate_auto(const std::filesystem::path &elf_path,
             unit_span_bytes,
             &direct_entry_ids,
             &import_stubs,
+            &unit_buckets,
         };
 
         std::ostringstream out;
