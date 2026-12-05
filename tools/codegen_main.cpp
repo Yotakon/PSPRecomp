@@ -89,6 +89,9 @@ std::string emit_regular(const psprecomp::DecodedInstruction &d, std::uint32_t p
     std::ostringstream out;
     switch (d.kind) {
     case psprecomp::OpcodeKind::Nop: out << "    // nop\n"; break;
+    case psprecomp::OpcodeKind::Break:
+        out << "    // break: debug trap, a no-op when no debugger is attached\n";
+        break;
     case psprecomp::OpcodeKind::Sync:
     case psprecomp::OpcodeKind::Cache:
         out << psprecomp::codegen::memory_ordering_statement(d.kind);
@@ -430,6 +433,16 @@ std::string emit_regular(const psprecomp::DecodedInstruction &d, std::uint32_t p
         const std::uint32_t source = (d.word >> 8u) & 0x7Fu;
         const std::uint32_t operation = (d.word >> 16u) & 3u;
         out << "    ctx.execute_vfpu_vx2i(" << destination << "u, " << source << "u, "
+            << source_length << "u, " << operation << "u);\n";
+        break;
+    }
+    case psprecomp::OpcodeKind::Vi2x: {
+        const std::uint32_t size_code = ((d.word >> 7u) & 1u) | (((d.word >> 15u) & 1u) << 1u);
+        const std::uint32_t source_length = size_code + 1u;
+        const std::uint32_t destination = d.word & 0x7Fu;
+        const std::uint32_t source = (d.word >> 8u) & 0x7Fu;
+        const std::uint32_t operation = ((d.word >> 16u) & 31u) - 28u;
+        out << "    ctx.execute_vfpu_vi2x(" << destination << "u, " << source << "u, "
             << source_length << "u, " << operation << "u);\n";
         break;
     }

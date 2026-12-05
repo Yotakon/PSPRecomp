@@ -348,6 +348,20 @@ static std::vector<std::uint8_t> make_vh2f_test_elf() {
     return bytes;
 }
 
+static std::vector<std::uint8_t> make_vi2x_test_elf() {
+    auto bytes = make_branch_delay_test_elf();
+    const std::uint32_t code[] = {
+        0xD03C8080u, // vi2uc.q C000, C000
+        0xD03D8080u, // vi2c.q  C000, C000
+        0xD03E8080u, // vi2us.q C000, C000
+        0xD03F8080u, // vi2s.q  C000, C000
+        0x03E00008u, // jr ra
+        0x00000000u, // nop
+    };
+    for (std::size_t i = 0; i < std::size(code); ++i) put32(bytes, 0x80u + i * 4u, code[i]);
+    return bytes;
+}
+
 static std::string shell_quote(const std::filesystem::path &path) {
 #ifdef _WIN32
     std::string value = path.string();
@@ -571,6 +585,85 @@ static void test_codegen_vh2f_lowering() {
             "VF2H.P was not lowered to the dedicated AOT helper");
     require(text.find("vfpu4 not lowered yet") == std::string::npos,
             "VFPU horizontal codegen retained the generic VFPU4 fallback");
+    std::filesystem::remove_all(root);
+#endif
+}
+
+static void test_codegen_vi2x_lowering() {
+#ifndef PSPRECOMP_CODEGEN_PATH
+    throw std::runtime_error("PSPRECOMP_CODEGEN_PATH was not provided by CMake");
+#else
+    const auto root = std::filesystem::temp_directory_path() / "psprecomp_vi2x_codegen_test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const auto elf_path = root / "vi2x.elf";
+    const auto csv_path = root / "functions.csv";
+    const auto cpp_path = root / "generated.cpp";
+
+    const auto bytes = make_vi2x_test_elf();
+    { std::ofstream out(elf_path, std::ios::binary); out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())); }
+    { std::ofstream out(csv_path); out << "name,address,size\nvi2x_test,0x08804000,0x00000018\n"; }
+
+    const std::filesystem::path codegen_path = PSPRECOMP_CODEGEN_PATH;
+    const std::string command = shell_quote(codegen_path) + " " + shell_quote(elf_path) + " " + shell_quote(csv_path) + " " + shell_quote(cpp_path);
+    require(std::system(shell_command(command).c_str()) == 0, "psp_recomp VI2X fixture generation failed");
+
+    std::string text;
+    {
+        std::ifstream generated(cpp_path);
+        text.assign((std::istreambuf_iterator<char>(generated)), std::istreambuf_iterator<char>());
+    }
+    require(text.find("ctx.execute_vfpu_vi2x(0u, 0u, 4u, 0u)") != std::string::npos,
+            "VI2UC.Q was not lowered to the dedicated AOT helper");
+    require(text.find("ctx.execute_vfpu_vi2x(0u, 0u, 4u, 1u)") != std::string::npos,
+            "VI2C.Q was not lowered to the dedicated AOT helper");
+    require(text.find("ctx.execute_vfpu_vi2x(0u, 0u, 4u, 2u)") != std::string::npos,
+            "VI2US.Q was not lowered to the dedicated AOT helper");
+    require(text.find("ctx.execute_vfpu_vi2x(0u, 0u, 4u, 3u)") != std::string::npos,
+            "VI2S.Q was not lowered to the dedicated AOT helper");
+    require(text.find("vi2uc not lowered yet") == std::string::npos &&
+                text.find("vi2c not lowered yet") == std::string::npos &&
+                text.find("vi2us not lowered yet") == std::string::npos &&
+                text.find("vi2s not lowered yet") == std::string::npos,
+            "VI2X codegen retained an unsupported fallback");
+    std::filesystem::remove_all(root);
+#endif
+}
+
+static void test_codegen_break_lowering() {
+#ifndef PSPRECOMP_CODEGEN_PATH
+    throw std::runtime_error("PSPRECOMP_CODEGEN_PATH was not provided by CMake");
+#else
+    const auto root = std::filesystem::temp_directory_path() / "psprecomp_break_codegen_test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const auto elf_path = root / "break.elf";
+    const auto csv_path = root / "functions.csv";
+    const auto cpp_path = root / "generated.cpp";
+
+    auto bytes = make_branch_delay_test_elf();
+    const std::uint32_t code[] = {
+        0x000001CDu, // break
+        0x03E00008u, // jr ra
+        0x00000000u, // nop
+    };
+    for (std::size_t i = 0; i < std::size(code); ++i) put32(bytes, 0x80u + i * 4u, code[i]);
+    { std::ofstream out(elf_path, std::ios::binary); out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())); }
+    { std::ofstream out(csv_path); out << "name,address,size\nbreak_test,0x08804000,0x0000000C\n"; }
+
+    const std::filesystem::path codegen_path = PSPRECOMP_CODEGEN_PATH;
+    const std::string command = shell_quote(codegen_path) + " " + shell_quote(elf_path) + " " + shell_quote(csv_path) + " " + shell_quote(cpp_path);
+    require(std::system(shell_command(command).c_str()) == 0, "psp_recomp BREAK fixture generation failed");
+
+    std::string text;
+    {
+        std::ifstream generated(cpp_path);
+        text.assign((std::istreambuf_iterator<char>(generated)), std::istreambuf_iterator<char>());
+    }
+    require(text.find("// break: debug trap") != std::string::npos,
+            "BREAK was not lowered to the debug-trap no-op");
+    require(text.find("special? not lowered yet") == std::string::npos,
+            "BREAK codegen retained the generic SPECIAL fallback");
     std::filesystem::remove_all(root);
 #endif
 }
@@ -853,6 +946,9 @@ int main() {
         const auto vflush = psprecomp::decode_allegrex(0xFFFF0000u);
         require(vflush.kind == psprecomp::OpcodeKind::Vflush && vflush.mnemonic == "vflush",
                 "VFLUSH decode failed");
+        const auto break_op = psprecomp::decode_allegrex(0x000001CDu);
+        require(break_op.kind == psprecomp::OpcodeKind::Break && break_op.mnemonic == "break",
+                "BREAK decode failed");
         require(psprecomp::decode_allegrex(0xFC000000u).kind == psprecomp::OpcodeKind::Vflush,
                 "VFPU sync/no-op decode failed");
         require(psprecomp::decode_allegrex(0x01A67804u).kind == psprecomp::OpcodeKind::Sllv,
@@ -948,6 +1044,18 @@ int main() {
         const auto vi2f = psprecomp::decode_allegrex(0xD2830182u);
         require(vi2f.kind == psprecomp::OpcodeKind::Vi2f && vi2f.mnemonic == "vi2f",
                 "VI2F.P classification failed");
+        require(psprecomp::decode_allegrex(0xD03C8080u).kind == psprecomp::OpcodeKind::Vi2x &&
+                    psprecomp::decode_allegrex(0xD03C8080u).mnemonic == "vi2uc",
+                "VI2UC.Q classification failed");
+        require(psprecomp::decode_allegrex(0xD03D8080u).kind == psprecomp::OpcodeKind::Vi2x &&
+                    psprecomp::decode_allegrex(0xD03D8080u).mnemonic == "vi2c",
+                "VI2C.Q classification failed");
+        require(psprecomp::decode_allegrex(0xD03E8080u).kind == psprecomp::OpcodeKind::Vi2x &&
+                    psprecomp::decode_allegrex(0xD03E8080u).mnemonic == "vi2us",
+                "VI2US.Q classification failed");
+        require(psprecomp::decode_allegrex(0xD03F8080u).kind == psprecomp::OpcodeKind::Vi2x &&
+                    psprecomp::decode_allegrex(0xD03F8080u).mnemonic == "vi2s",
+                "VI2S.Q classification failed");
         const auto vf2iz = psprecomp::decode_allegrex(0xD2202020u);
         require(vf2iz.kind == psprecomp::OpcodeKind::Vf2i && vf2iz.mnemonic == "vf2iz",
                 "VF2IZ.S classification failed");
@@ -1054,6 +1162,31 @@ int main() {
         require(std::fabs(vrot_result[0] - 0.70710677f) < 0.000001f &&
                     std::fabs(vrot_result[1] - 0.70710677f) < 0.000001f,
                 "VROT.P cosine/sine lanes failed");
+
+        psprecomp::AllegrexContext vi2x_context{};
+        vi2x_context.eat_vfpu_prefixes();
+        const float vi2x_source[4]{1.0f, 2.0f, 0.5f, -1.0f};
+        vi2x_context.write_vfpu_vector(vi2x_source, 0u, 4u);
+        vi2x_context.execute_vfpu_vi2x(0x3Cu, 0u, 4u, 0u);
+        require(vi2x_context.vfpu_scalar_bits(0x3Cu) == 0x007E807Fu,
+                "VI2UC.Q packed 8-bit unsigned lanes failed");
+        vi2x_context.execute_vfpu_vi2x(0x3Cu, 0u, 4u, 1u);
+        require(vi2x_context.vfpu_scalar_bits(0x3Cu) == 0xBF3F403Fu,
+                "VI2C.Q packed 8-bit signed lanes failed");
+        vi2x_context.execute_vfpu_vi2x(0x3Cu, 0u, 4u, 2u);
+        float vi2x_pair[4]{};
+        vi2x_context.read_vfpu_vector(vi2x_pair, 0x3Cu, 2u);
+        require(std::bit_cast<std::uint32_t>(vi2x_pair[0]) == 0x80007F00u &&
+                    std::bit_cast<std::uint32_t>(vi2x_pair[1]) == 0x00007E00u,
+                "VI2US.Q packed 16-bit unsigned lanes failed");
+        vi2x_context.execute_vfpu_vi2x(0x3Cu, 0u, 4u, 3u);
+        vi2x_context.read_vfpu_vector(vi2x_pair, 0x3Cu, 2u);
+        require(std::bit_cast<std::uint32_t>(vi2x_pair[0]) == 0x40003F80u &&
+                    std::bit_cast<std::uint32_t>(vi2x_pair[1]) == 0xBF803F00u,
+                "VI2S.Q packed 16-bit signed lanes failed");
+        require(vi2x_context.vfpu_ctrl[0] == 0xE4u && vi2x_context.vfpu_ctrl[1] == 0xE4u &&
+                    vi2x_context.vfpu_ctrl[2] == 0u,
+                "VI2X did not consume VFPU prefixes");
 
         psprecomp::AllegrexContext vdot_context{};
         vdot_context.eat_vfpu_prefixes();
@@ -1638,6 +1771,8 @@ int main() {
         test_codegen_link_branch_before_delay_slot();
         test_codegen_zero_divisor_constant_folding();
         test_codegen_vh2f_lowering();
+        test_codegen_vi2x_lowering();
+        test_codegen_break_lowering();
         test_vfpu_branch_cfg_discovery();
         test_automatic_cfg_and_codegen();
         test_automatic_cross_unit_tail_chaining();

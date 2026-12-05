@@ -67,6 +67,7 @@ DecodedInstruction decode_allegrex(std::uint32_t word) {
         case 0x0A: d.kind = OpcodeKind::Movz; d.mnemonic = "movz"; break;
         case 0x0B: d.kind = OpcodeKind::Movn; d.mnemonic = "movn"; break;
         case 0x0C: d.kind = OpcodeKind::Syscall; d.mnemonic = "syscall"; break;
+        case 0x0D: d.kind = OpcodeKind::Break; d.mnemonic = "break"; break;
         case 0x0F: d.kind = OpcodeKind::Sync; d.mnemonic = "sync"; break;
         case 0x10: d.kind = OpcodeKind::Mfhi; d.mnemonic = "mfhi"; break;
         case 0x11: d.kind = OpcodeKind::Mthi; d.mnemonic = "mthi"; break;
@@ -309,6 +310,11 @@ DecodedInstruction decode_allegrex(std::uint32_t word) {
             d.kind = OpcodeKind::Vx2i;
             static constexpr const char *names[4]{"vuc2i", "vc2i", "vus2i", "vs2i"};
             d.mnemonic = names[operation - 24u];
+        } else if (group == 1u && operation >= 28u && operation <= 31u) {
+            // vi2uc/vi2c/vi2us/vi2s pack float bits into 8/16-bit components.
+            d.kind = OpcodeKind::Vi2x;
+            static constexpr const char *names[4]{"vi2uc", "vi2c", "vi2us", "vi2s"};
+            d.mnemonic = names[operation - 28u];
         } else if (group >= 16u && group <= 19u) {
             d.kind = OpcodeKind::Vf2i;
             static constexpr const char *names[4]{"vf2in", "vf2iz", "vf2iu", "vf2id"};

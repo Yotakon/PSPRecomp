@@ -616,6 +616,65 @@ struct alignas(16) AllegrexContext {
         write_vfpu_vector_with_destination_prefix(result, destination_register, destination_length);
     }
 
+    // VI2UC/VI2C/VI2US/VI2S (VFPU4 group 1, operations 28..31).  The hardware
+    // does not perform a numeric conversion: it truncates the binary32 bit
+    // pattern.  Keep the same behaviour as ppsspp's interpreter, including the
+    // four-lane S-prefix view and the single/pair destination sizes.
+    void execute_vfpu_vi2x(std::uint32_t destination_register,
+                           std::uint32_t source_register,
+                           std::uint32_t source_length,
+                           std::uint32_t operation) noexcept {
+        if (source_length == 0u || source_length > 4u || operation > 3u) return;
+
+        float source[4]{};
+        read_vfpu_vector(source, source_register, source_length);
+        apply_vfpu_source_prefix(source, 4u, 0u);
+
+        std::uint32_t packed[2]{};
+        std::uint32_t destination_length = 1u;
+        if (operation <= 1u) {
+            for (std::uint32_t lane = 0u; lane < 4u; ++lane) {
+                const std::uint32_t bits = std::bit_cast<std::uint32_t>(source[lane]);
+                std::uint32_t component;
+                if (operation == 0u) { // VI2UC
+                    std::int32_t value = static_cast<std::int32_t>(bits);
+                    if (value < 0) value = 0;
+                    component = static_cast<std::uint32_t>(value) >> 23u;
+                } else { // VI2C
+                    component = bits >> 24u;
+                }
+                packed[0] |= (component & 0xFFu) << (lane * 8u);
+            }
+        } else {
+            const std::uint32_t pairs = (source_length + 1u) / 2u;
+            for (std::uint32_t pair = 0u; pair < pairs; ++pair) {
+                const std::uint32_t low_bits = std::bit_cast<std::uint32_t>(source[pair * 2u]);
+                const std::uint32_t high_bits = std::bit_cast<std::uint32_t>(source[pair * 2u + 1u]);
+                std::uint32_t low;
+                std::uint32_t high;
+                if (operation == 2u) { // VI2US
+                    std::int32_t low_value = static_cast<std::int32_t>(low_bits);
+                    std::int32_t high_value = static_cast<std::int32_t>(high_bits);
+                    if (low_value < 0) low_value = 0;
+                    if (high_value < 0) high_value = 0;
+                    low = static_cast<std::uint32_t>(low_value) >> 15u;
+                    high = static_cast<std::uint32_t>(high_value) >> 15u;
+                } else { // VI2S
+                    low = low_bits >> 16u;
+                    high = high_bits >> 16u;
+                }
+                packed[pair] = low | (high << 16u);
+            }
+            destination_length = source_length <= 2u ? 1u : 2u;
+        }
+
+        const float result[2]{
+            std::bit_cast<float>(packed[0]),
+            std::bit_cast<float>(packed[1]),
+        };
+        write_vfpu_vector_with_destination_prefix(result, destination_register, destination_length);
+    }
+
     template <std::uint32_t DestinationScalarRegister, std::uint32_t SourceRegister,
               std::uint32_t TargetRegister, std::uint32_t Length>
     PSPRECOMP_CONTEXT_FORCEINLINE void execute_vfpu_vdot_ct() noexcept {
