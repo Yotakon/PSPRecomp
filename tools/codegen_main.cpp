@@ -1577,7 +1577,12 @@ int generate_auto(const std::filesystem::path &elf_path,
     std::set<std::filesystem::path> expected_cpp;
     std::size_t rewritten_units = 0u;
     std::size_t registered_entries = 0u;
+    std::size_t unit_index = 0u;
     for (const auto &unit : units) {
+        ++unit_index;
+        if (unit_index == 1u || unit_index % 5u == 0u || unit_index == units.size()) {
+            std::cerr << "[auto] unidad " << unit_index << "/" << units.size() << std::endl;
+        }
         std::ostringstream suffix;
         suffix << std::setfill('0') << std::setw(4) << unit.bucket;
         const std::string suffix_text = suffix.str();
