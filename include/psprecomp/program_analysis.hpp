@@ -49,6 +49,7 @@ struct ProgramAnalysis {
 // el programa entero por cada semilla).
 [[nodiscard]] ProgramAnalysis analyze_program_linear(const Elf32Image &elf,
                                                      const GuestMemory &memory,
-                                                     std::uint32_t load_base);
+                                                     std::uint32_t load_base,
+                                                     const std::vector<std::uint32_t> &extra_seeds = {});
 
 } // namespace psprecomp

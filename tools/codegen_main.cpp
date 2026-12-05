@@ -1464,10 +1464,35 @@ bool write_text_if_changed(const std::filesystem::path &path, const std::string 
     return true;
 }
 
+std::vector<std::uint32_t> read_seed_csv(const std::filesystem::path &path) {
+    std::vector<std::uint32_t> seeds;
+    std::ifstream in(path);
+    if (!in) return seeds;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::size_t start = 0;
+        while (start < line.size()) {
+            const std::size_t comma = line.find_first_of(",; \t", start);
+            std::string token = line.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            start = comma == std::string::npos ? line.size() : comma + 1;
+            if (token.empty()) continue;
+            char *end = nullptr;
+            const unsigned long value = std::strtoul(token.c_str(), &end, 0);
+            if (end != token.c_str() && *end == '\0' && value <= 0xFFFFFFFFul &&
+                value >= 0x08800000ul) {
+                seeds.push_back(static_cast<std::uint32_t>(value));
+                break;
+            }
+        }
+    }
+    return seeds;
+}
+
 int generate_auto(const std::filesystem::path &elf_path,
                   const std::filesystem::path &output_dir,
                   std::uint32_t load_base,
-                  std::uint32_t unit_span_bytes) {
+                  std::uint32_t unit_span_bytes,
+                  const std::filesystem::path &seeds_path = {}) {
     const auto elf = psprecomp::Elf32Image::from_file(elf_path);
     psprecomp::GuestMemory memory;
     (void)elf.load_and_relocate(memory, load_base);
@@ -1477,7 +1502,9 @@ int generate_auto(const std::filesystem::path &elf_path,
     for (const auto &import : imports) import_stubs.insert(import.stub_address);
     // --auto solo usa semillas y etiquetas: el recorrido global por lista de
     // trabajo es O(n) y no reanaliza el programa por cada semilla.
-    const auto program = psprecomp::analyze_program_linear(elf, memory, load_base);
+    const auto extra_seeds = seeds_path.empty() ? std::vector<std::uint32_t>{}
+                                                : read_seed_csv(seeds_path);
+    const auto program = psprecomp::analyze_program_linear(elf, memory, load_base, extra_seeds);
     if (program.executable_ranges.empty()) throw psprecomp::Error("ELF has no executable ranges");
 
     std::filesystem::create_directories(output_dir);
@@ -1658,8 +1685,8 @@ int generate_auto(const std::filesystem::path &elf_path,
 int main(int argc, char **argv) {
     try {
         if (argc >= 4 && std::string_view(argv[2]) == "--auto") {
-            if (argc > 6) {
-                std::cerr << "Usage: psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [unit_span_bytes]\n";
+            if (argc > 7) {
+                std::cerr << "Usage: psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [unit_span_bytes] [seeds_csv]\n";
                 return 2;
             }
             const std::uint32_t load_base = argc >= 5
@@ -1669,7 +1696,8 @@ int main(int argc, char **argv) {
                 ? static_cast<std::uint32_t>(std::stoul(argv[5], nullptr, 0))
                 : 0x20000u;
             if (unit_span == 0u || (unit_span & 3u) != 0u) throw psprecomp::Error("unit_span_bytes must be non-zero and 4-byte aligned");
-            return generate_auto(argv[1], argv[3], load_base, unit_span);
+            const std::filesystem::path seeds = argc >= 7 ? argv[6] : std::filesystem::path{};
+            return generate_auto(argv[1], argv[3], load_base, unit_span, seeds);
         }
         if (argc == 4) return generate_manual(argv[1], argv[2], argv[3]);
         std::cerr << "Usage:\n"

@@ -469,7 +469,8 @@ ProgramAnalysis analyze_program(const Elf32Image &elf,
 
 ProgramAnalysis analyze_program_linear(const Elf32Image &elf,
                                        const GuestMemory &memory,
-                                       std::uint32_t load_base) {
+                                       std::uint32_t load_base,
+                                       const std::vector<std::uint32_t> &extra_seeds) {
     ProgramAnalysis program{};
 #if defined(__ANDROID__)
     if (mallopt != nullptr) {
@@ -479,6 +480,11 @@ ProgramAnalysis analyze_program_linear(const Elf32Image &elf,
 #endif
     program.executable_ranges = executable_ranges_for(elf, load_base);
     program.seeds = collect_initial_seeds(elf, memory, load_base, program.executable_ranges);
+    for (const std::uint32_t seed : extra_seeds) {
+        if (is_executable_address(program.executable_ranges, seed)) {
+            program.seeds.emplace(seed, "extra_seed");
+        }
+    }
 
     std::unordered_set<std::uint32_t> visited;
     std::unordered_set<std::uint32_t> entries;
