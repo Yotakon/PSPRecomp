@@ -30,6 +30,7 @@ std::uint64_t g_heartbeat_interval = 0u;
 RuntimeStarvationHook g_starvation_hook = nullptr;
 std::uint64_t g_starvation_interval = 0u;
 RuntimePreDispatchHook g_pre_dispatch_hook = nullptr;
+RuntimeMissHook g_miss_hook = nullptr;
 RuntimePostDispatchHook g_post_dispatch_hook = nullptr;
 RuntimePreChainedCallHook g_pre_chained_call_hook = nullptr;
 RuntimePostChainedCallHook g_post_chained_call_hook = nullptr;
@@ -96,6 +97,9 @@ void set_runtime_starvation_hook(RuntimeStarvationHook hook, std::uint64_t inter
 
 void set_runtime_pre_dispatch_hook(RuntimePreDispatchHook hook) noexcept {
     g_pre_dispatch_hook = hook;
+}
+void set_runtime_miss_hook(RuntimeMissHook hook) noexcept {
+    g_miss_hook = hook;
 }
 void set_runtime_post_dispatch_hook(RuntimePostDispatchHook hook) noexcept {
     g_post_dispatch_hook = hook;
@@ -580,6 +584,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
             const std::int32_t dispatch_thread_uid = g_runtime_thread_uid;
             RecompiledFunction function = lookup_function(before);
             if (function == nullptr) {
+                if (g_miss_hook != nullptr && g_miss_hook(*this, cpu_, before)) return;
                 stop("No recompiled function registered at " + hex32(before));
                 return;
             }
@@ -657,6 +662,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
             RecompiledFunction function = lookup_generated_unit(before);
             if (function == nullptr) function = lookup_function(before);
             if (function == nullptr) {
+                if (g_miss_hook != nullptr && g_miss_hook(*this, cpu_, before)) continue;
                 stop("No recompiled function registered at " + hex32(before));
                 break;
             }
@@ -716,6 +722,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
         RecompiledFunction function = lookup_function(before);
         const FunctionEntry *function_entry = lookup_entry(before);
         if (function == nullptr) {
+            if (g_miss_hook != nullptr && g_miss_hook(*this, cpu_, before)) continue;
             stop("No recompiled function registered at " + hex32(before));
             break;
         }

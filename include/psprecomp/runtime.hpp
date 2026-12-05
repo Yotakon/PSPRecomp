@@ -384,6 +384,11 @@ void set_runtime_pre_dispatch_hook(RuntimePreDispatchHook hook) noexcept;
 using RuntimePostDispatchHook = void (*)(Runtime &, AllegrexContext &, std::uint32_t dispatch_pc,
                                          std::int32_t dispatch_thread_uid);
 void set_runtime_post_dispatch_hook(RuntimePostDispatchHook hook) noexcept;
+// Se invoca cuando un despacho no tiene funcion AOT/HLE registrada. Si devuelve
+// true el runtime considera el pc "atendido" (por ejemplo saltando a $ra) y
+// sigue ejecutando; si no, se detiene como siempre.
+using RuntimeMissHook = bool (*)(Runtime &, AllegrexContext &, std::uint32_t pc);
+void set_runtime_miss_hook(RuntimeMissHook hook) noexcept;
 
 // Optional diagnostics around native cross-unit calls.  Unlike the outer
 // dispatch hooks these fire for calls performed through invoke_chained_call(),
