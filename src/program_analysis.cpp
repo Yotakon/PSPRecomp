@@ -9,6 +9,22 @@
 #include <optional>
 #include <unordered_map>
 
+#if defined(__ANDROID__)
+#include <malloc.h>
+// Bionic exporta mallopt pero no lo declara en <malloc.h> publico. Debil para
+// que la app siga funcionando en versiones que no lo traen.
+extern "C" int mallopt(int param, int value) __attribute__((weak));
+#ifndef M_DECAY_TIME
+#define M_DECAY_TIME (-100)
+#endif
+#ifndef M_PURGE
+#define M_PURGE (-101)
+#endif
+#ifndef M_PURGE_ALL
+#define M_PURGE_ALL (-104)
+#endif
+#endif
+
 namespace psprecomp {
 namespace {
 
@@ -410,24 +426,42 @@ bool is_executable_address(const std::vector<ExecutableRange> &ranges, std::uint
 ProgramAnalysis analyze_program(const Elf32Image &elf,
                                 const GuestMemory &memory,
                                 std::uint32_t load_base,
-                                std::size_t max_instructions_per_function) {
+                                std::size_t max_instructions_per_function,
+                                bool keep_function_bodies) {
     ProgramAnalysis program{};
+#if defined(__ANDROID__)
+    // Bionic conserva en RSS la memoria liberada; con el corpus --auto el pico
+    // real es de decenas de MB, pero sin esto el proceso puede parecer que usa
+    // gigabytes y el LMK mata la app.
+    if (mallopt != nullptr) {
+        mallopt(M_DECAY_TIME, 0);
+        mallopt(M_PURGE_ALL, 0);
+    }
+#endif
     program.executable_ranges = executable_ranges_for(elf, load_base);
     program.seeds = collect_initial_seeds(elf, memory, load_base, program.executable_ranges);
-    program.functions.reserve(program.seeds.size());
+    if (keep_function_bodies) program.functions.reserve(program.seeds.size());
 
     std::unordered_map<std::uint32_t, std::size_t> label_owners;
+    std::size_t function_index = 0u;
     for (const auto &[entry, source] : program.seeds) {
         (void)source;
         auto function = analyze_function(entry, memory, program.executable_ranges, program.seeds,
                                          max_instructions_per_function);
         for (const auto label : function.labels) program.covered_labels.insert(label);
         for (const auto label : function.entry_labels) {
-            const auto [it, inserted] = label_owners.emplace(label, program.functions.size());
-            if (!inserted && it->second != program.functions.size()) ++program.overlapping_label_count;
+            const auto [it, inserted] = label_owners.emplace(label, function_index);
+            if (!inserted && it->second != function_index) ++program.overlapping_label_count;
             program.covered_entry_labels.insert(label);
         }
-        program.functions.push_back(std::move(function));
+        // El corpus --auto solo necesita la union de etiquetas; conservar un
+        // FunctionAnalysis por semilla multiplica la RAM (varias funciones
+        // agotan las 131.072 instrucciones) sin aportar nada al generador.
+        if (keep_function_bodies) program.functions.push_back(std::move(function));
+#if defined(__ANDROID__)
+        if ((function_index & 0x3Fu) == 0u && mallopt != nullptr) mallopt(M_PURGE_ALL, 0);
+#endif
+        ++function_index;
     }
     return program;
 }

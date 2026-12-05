@@ -22,6 +22,17 @@
 #include <sstream>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <malloc.h>
+extern "C" int mallopt(int param, int value) __attribute__((weak));
+#ifndef M_PURGE
+#define M_PURGE (-101)
+#endif
+#ifndef M_PURGE_ALL
+#define M_PURGE_ALL (-104)
+#endif
+#endif
+
 namespace {
 struct Function {
     std::string name;
@@ -1456,7 +1467,10 @@ int generate_auto(const std::filesystem::path &elf_path,
     if (const auto module = elf.find_module_info(memory, load_base)) imports = elf.scan_imports(memory, *module);
     std::set<std::uint32_t> import_stubs;
     for (const auto &import : imports) import_stubs.insert(import.stub_address);
-    const auto program = psprecomp::analyze_program(elf, memory, load_base);
+    // --auto solo usa semillas y etiquetas: no conserva el cuerpo de cada
+    // FunctionAnalysis, que es lo que disparaba el pico de RAM.
+    const auto program = psprecomp::analyze_program(
+        elf, memory, load_base, 131072u, /*keep_function_bodies=*/false);
     if (program.executable_ranges.empty()) throw psprecomp::Error("ELF has no executable ranges");
 
     std::filesystem::create_directories(output_dir);
@@ -1571,6 +1585,11 @@ int generate_auto(const std::filesystem::path &elf_path,
         }
         out << "}\n} // namespace psprecomp\n";
         rewritten_units += write_text_if_changed(path, out.str()) ? 1u : 0u;
+#if defined(__ANDROID__)
+        // El corpus se emite unidad a unidad; purgar aqui evita que el
+        // asignador retenga el texto temporal de cada unidad.
+        if (mallopt != nullptr) mallopt(M_PURGE_ALL, 0);
+#endif
     }
 
     const auto registry_path = output_dir / "generated_registry.cpp";
