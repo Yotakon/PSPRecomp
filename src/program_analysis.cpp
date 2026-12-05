@@ -8,6 +8,7 @@
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(__ANDROID__)
 #include <malloc.h>
@@ -463,6 +464,84 @@ ProgramAnalysis analyze_program(const Elf32Image &elf,
 #endif
         ++function_index;
     }
+    return program;
+}
+
+ProgramAnalysis analyze_program_linear(const Elf32Image &elf,
+                                       const GuestMemory &memory,
+                                       std::uint32_t load_base) {
+    ProgramAnalysis program{};
+#if defined(__ANDROID__)
+    if (mallopt != nullptr) {
+        mallopt(M_DECAY_TIME, 0);
+        mallopt(M_PURGE_ALL, 0);
+    }
+#endif
+    program.executable_ranges = executable_ranges_for(elf, load_base);
+    program.seeds = collect_initial_seeds(elf, memory, load_base, program.executable_ranges);
+
+    std::unordered_set<std::uint32_t> visited;
+    std::unordered_set<std::uint32_t> entries;
+    std::deque<std::uint32_t> pending;
+    visited.reserve(program.seeds.size() * 32u + 1024u);
+    entries.reserve(program.seeds.size() * 2u + 1024u);
+    for (const auto &[entry, source] : program.seeds) {
+        (void)source;
+        entries.insert(entry);
+        pending.push_back(entry);
+    }
+
+    // Lista de trabajo global: cada instruccion se decodifica una sola vez.
+    // Las semillas y los destinos de salto/fallthrough son entradas de bloque.
+    std::size_t purged = 0u;
+    while (!pending.empty()) {
+        std::uint32_t pc = pending.front();
+        pending.pop_front();
+        if (!is_executable_address(program.executable_ranges, pc)) continue;
+        entries.insert(pc);
+
+        while (is_executable_address(program.executable_ranges, pc)) {
+            if (!visited.insert(pc).second) break;
+            const auto decoded = decode_allegrex(memory.load32(pc));
+
+            if (is_conditional_branch(decoded.kind)) {
+                const std::uint32_t taken = branch_target(pc, decoded);
+                const std::uint32_t fallthrough = pc + 8u;
+                if (is_executable_address(program.executable_ranges, taken)) pending.push_back(taken);
+                if (is_executable_address(program.executable_ranges, fallthrough)) pending.push_back(fallthrough);
+                break;
+            }
+            if (decoded.kind == OpcodeKind::J) {
+                const std::uint32_t target = direct_jump_target(pc, decoded);
+                if (is_executable_address(program.executable_ranges, target)) pending.push_back(target);
+                break;
+            }
+            if (decoded.kind == OpcodeKind::Jal) {
+                const std::uint32_t target = direct_jump_target(pc, decoded);
+                const std::uint32_t continuation = pc + 8u;
+                if (is_executable_address(program.executable_ranges, target)) pending.push_back(target);
+                if (is_executable_address(program.executable_ranges, continuation)) pending.push_back(continuation);
+                break;
+            }
+            if (decoded.kind == OpcodeKind::Jalr) {
+                const std::uint32_t continuation = pc + 8u;
+                if (is_executable_address(program.executable_ranges, continuation)) pending.push_back(continuation);
+                break;
+            }
+            if (decoded.kind == OpcodeKind::Jr) break;
+
+            pc += decoded.has_delay_slot() ? 8u : 4u;
+        }
+
+#if defined(__ANDROID__)
+        if ((++purged & 0xFFFu) == 0u && mallopt != nullptr) mallopt(M_PURGE_ALL, 0);
+#else
+        ++purged;
+#endif
+    }
+
+    program.covered_labels.insert(visited.begin(), visited.end());
+    program.covered_entry_labels.insert(entries.begin(), entries.end());
     return program;
 }
 

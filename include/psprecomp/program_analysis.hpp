@@ -44,4 +44,11 @@ struct ProgramAnalysis {
                                               std::size_t max_instructions_per_function = 131072u,
                                               bool keep_function_bodies = true);
 
+// Analisis global por lista de trabajo: recorre cada instruccion una sola vez
+// desde todas las semillas. Es el que usa `--auto` (O(n) en vez de reanalizar
+// el programa entero por cada semilla).
+[[nodiscard]] ProgramAnalysis analyze_program_linear(const Elf32Image &elf,
+                                                     const GuestMemory &memory,
+                                                     std::uint32_t load_base);
+
 } // namespace psprecomp

@@ -1473,10 +1473,9 @@ int generate_auto(const std::filesystem::path &elf_path,
     if (const auto module = elf.find_module_info(memory, load_base)) imports = elf.scan_imports(memory, *module);
     std::set<std::uint32_t> import_stubs;
     for (const auto &import : imports) import_stubs.insert(import.stub_address);
-    // --auto solo usa semillas y etiquetas: no conserva el cuerpo de cada
-    // FunctionAnalysis, que es lo que disparaba el pico de RAM.
-    const auto program = psprecomp::analyze_program(
-        elf, memory, load_base, 131072u, /*keep_function_bodies=*/false);
+    // --auto solo usa semillas y etiquetas: el recorrido global por lista de
+    // trabajo es O(n) y no reanaliza el programa por cada semilla.
+    const auto program = psprecomp::analyze_program_linear(elf, memory, load_base);
     if (program.executable_ranges.empty()) throw psprecomp::Error("ELF has no executable ranges");
 
     std::filesystem::create_directories(output_dir);
