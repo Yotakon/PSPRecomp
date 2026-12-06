@@ -607,6 +607,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
                 throw Error(message.str());
             }
             cpu_.gpr[0] = 0u;
+            if (yield_requested_) { yield_requested_ = false; stop("yield"); return; }
             if (!stopped_ && g_post_dispatch_hook != nullptr)
                 g_post_dispatch_hook(*this, cpu_, before, dispatch_thread_uid);
             if (!stopped_) (void)account_dispatch_work(cpu_, true);
@@ -686,6 +687,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
             }
             // `$zero` is now enforced at every generated/HLE write site. Do not
             // dirty the context register cache line after every outer dispatch.
+            if (yield_requested_) { yield_requested_ = false; stop("yield"); break; }
             if (!stopped_ && g_post_dispatch_hook != nullptr)
                 g_post_dispatch_hook(*this, cpu_, before, dispatch_thread_uid);
             if (progress_every != 0u && executed_dispatches + 1u >= next_progress) {
@@ -1030,6 +1032,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
                           << " next_pc=" << hex32(cpu_.pc) << "\n";
             }
         }
+        if (yield_requested_) { yield_requested_ = false; stop("yield"); break; }
         if (!stopped_ && g_post_dispatch_hook != nullptr)
             g_post_dispatch_hook(*this, cpu_, before, current_snapshot.thread_uid);
         // Starvation preemption must behave identically under diagnostics, or a

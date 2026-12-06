@@ -76,6 +76,11 @@ public:
     explicit Runtime(std::uint32_t ram_size = 32u * 1024u * 1024u);
 
     GuestMemory &memory() noexcept { return memory_; }
+    // Contexto del hilo en ejecucion (el host lo guarda/restaura al cambiar).
+    AllegrexContext &context() noexcept { return cpu_; }
+    const AllegrexContext &context() const noexcept { return cpu_; }
+    // Pide al bucle de despacho que devuelva el control al host (yield).
+    void request_yield() noexcept { yield_requested_ = true; }
     const GuestMemory &memory() const noexcept { return memory_; }
     NidRegistry &nids() noexcept;
     const NidRegistry &nids() const noexcept;
@@ -323,6 +328,7 @@ private:
     std::vector<const HleFunction *> import_bindings_;
     std::filesystem::path game_root_;
     bool stopped_{};
+    bool yield_requested_{};
     std::string stop_reason_;
     bool hle_histogram_enabled_{};
     // keep high-frequency dispatch counters completely cold unless
