@@ -256,6 +256,41 @@ static std::vector<std::uint8_t> make_branch_delay_test_elf() {
     return bytes;
 }
 
+static std::vector<std::uint8_t> make_unconditional_branch_test_elf() {
+    std::vector<std::uint8_t> bytes(0x98u, 0u);
+    bytes[0] = 0x7Fu; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
+    bytes[4] = 1u; bytes[5] = 1u; bytes[6] = 1u;
+    put16(bytes, 16u, 2u);          // ET_EXEC
+    put16(bytes, 18u, 8u);          // EM_MIPS
+    put32(bytes, 20u, 1u);
+    put32(bytes, 24u, 0x08804000u);
+    put32(bytes, 28u, 52u);
+    put16(bytes, 40u, 52u);
+    put16(bytes, 42u, 32u);
+    put16(bytes, 44u, 1u);
+    put16(bytes, 46u, 40u);
+
+    put32(bytes, 52u, 1u);          // PT_LOAD
+    put32(bytes, 56u, 0x80u);
+    put32(bytes, 60u, 0x08804000u);
+    put32(bytes, 64u, 0x08804000u);
+    put32(bytes, 68u, 0x18u);
+    put32(bytes, 72u, 0x18u);
+    put32(bytes, 76u, 5u);
+    put32(bytes, 80u, 16u);
+
+    const std::uint32_t code[] = {
+        0x10000003u, // beq zero, zero, 0x08804010 (the assembler's `b` form)
+        0x00000000u, // delay slot
+        0x24020063u, // dead: addiu v0, zero, 99 (must not be decoded)
+        0x03E00008u, // dead: jr ra
+        0x03E00008u, // target: jr ra
+        0x00000000u, // nop
+    };
+    for (std::size_t i = 0; i < std::size(code); ++i) put32(bytes, 0x80u + i * 4u, code[i]);
+    return bytes;
+}
+
 static std::vector<std::uint8_t> make_cross_unit_branch_test_elf() {
     std::vector<std::uint8_t> bytes(0xC8u, 0u);
     bytes[0] = 0x7Fu; bytes[1] = 'E'; bytes[2] = 'L'; bytes[3] = 'F';
@@ -728,6 +763,55 @@ static void test_vfpu_branch_cfg_discovery() {
     require(function.entry_labels.contains(0x08804010u), "VFPU branch CFG missed taken target entry");
     require(program.covered_entry_labels.contains(0x08804010u),
             "VFPU branch target was not exported as a dispatcher entry");
+}
+
+static void test_unconditional_branch_fallthrough() {
+    const auto bytes = make_unconditional_branch_test_elf();
+    auto elf = psprecomp::Elf32Image::from_bytes(bytes, "unconditional_branch.elf");
+    psprecomp::GuestMemory memory;
+    (void)elf.load_and_relocate(memory, psprecomp::kDefaultPspUserLoadBase);
+
+    const auto linear = psprecomp::analyze_program_linear(elf, memory, psprecomp::kDefaultPspUserLoadBase);
+    require(linear.covered_labels.contains(0x08804000u), "Unconditional branch entry was not decoded");
+    require(linear.covered_labels.contains(0x08804010u), "Unconditional branch target was not decoded");
+    require(!linear.covered_labels.contains(0x08804008u),
+            "Unconditional BEQ fallthrough was decoded as reachable code");
+    require(!linear.covered_entry_labels.contains(0x08804008u),
+            "Unconditional BEQ fallthrough was registered as a block entry");
+
+    const auto program = psprecomp::analyze_program(elf, memory, psprecomp::kDefaultPspUserLoadBase);
+    require(program.covered_labels.contains(0x08804010u), "Unconditional branch target was not analyzed");
+    require(!program.covered_labels.contains(0x08804008u),
+            "Full analysis decoded the unconditional BEQ fallthrough");
+    require(!program.covered_entry_labels.contains(0x08804008u),
+            "Full analysis registered the unconditional BEQ fallthrough as an entry");
+    require(program.seeds.find(0x08804008u) == program.seeds.end(),
+            "Unconditional BEQ fallthrough was seeded as a function");
+}
+
+static void test_executable_address_alignment() {
+    const std::vector<psprecomp::ExecutableRange> ranges{{0x08804000u, 0x08804040u}};
+    require(psprecomp::is_executable_address(ranges, 0x08804000u),
+            "Aligned executable address was rejected");
+    require(psprecomp::is_executable_address(ranges, 0x08804004u),
+            "Aligned in-range executable address was rejected");
+    require(!psprecomp::is_executable_address(ranges, 0x08804002u),
+            "Unaligned executable address was accepted");
+    require(!psprecomp::is_executable_address(ranges, 0x08804006u),
+            "Unaligned executable address was accepted");
+    require(!psprecomp::is_executable_address(ranges, 0x08803FFEu),
+            "Unaligned address before the executable range was accepted");
+
+    const auto bytes = make_unconditional_branch_test_elf();
+    auto elf = psprecomp::Elf32Image::from_bytes(bytes, "unaligned_seed.elf");
+    psprecomp::GuestMemory memory;
+    (void)elf.load_and_relocate(memory, psprecomp::kDefaultPspUserLoadBase);
+    const auto program = psprecomp::analyze_program_linear(
+        elf, memory, psprecomp::kDefaultPspUserLoadBase, {0x08804002u, 0x08804006u});
+    require(program.seeds.find(0x08804002u) == program.seeds.end(),
+            "Unaligned extra seed was accepted");
+    require(!program.covered_entry_labels.contains(0x08804002u),
+            "Unaligned extra seed reached the analysis worklist");
 }
 
 static void test_automatic_cfg_and_codegen() {
@@ -1774,6 +1858,8 @@ int main() {
         test_codegen_vi2x_lowering();
         test_codegen_break_lowering();
         test_vfpu_branch_cfg_discovery();
+        test_unconditional_branch_fallthrough();
+        test_executable_address_alignment();
         test_automatic_cfg_and_codegen();
         test_automatic_cross_unit_tail_chaining();
         test_materialized_function_pointer_discovery();

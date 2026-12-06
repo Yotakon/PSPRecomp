@@ -516,6 +516,9 @@ std::filesystem::path Runtime::translate_path(const std::string &psp_path) const
 void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
     stopped_ = false;
     stop_reason_.clear();
+    // Un yield pedido fuera de la ventana de despacho (p. ej. tras el ultimo
+    // dispatch del run anterior) no debe abortar el primer dispatch de este.
+    yield_requested_ = false;
     cpu_.pc = entry;
     load_counted_pcs();
     const bool profile_dispatch = std::getenv("PSPRECOMP_PROFILE_DISPATCH") != nullptr;

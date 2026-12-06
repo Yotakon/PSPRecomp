@@ -52,6 +52,16 @@ std::uint32_t branch_target(std::uint32_t pc, const DecodedInstruction &decoded)
     return pc + 4u + static_cast<std::uint32_t>(displacement);
 }
 
+// `b label` is encoded as BEQ $zero, $zero, label. The decoder has no separate
+// opcode for it, so the CFG must recognise the all-zero form to avoid treating
+// the word after the delay slot as reachable (it is normally data or padding).
+bool is_unconditional_beq(const DecodedInstruction &decoded) noexcept {
+    if (decoded.rs != 0u || decoded.rt != 0u) return false;
+    // `b` y `beql` con ambos registros $zero: siempre se toma, asi que el
+    // fallthrough tras el delay slot es codigo muerto (datos o padding).
+    return decoded.kind == OpcodeKind::Beq || decoded.kind == OpcodeKind::Beql;
+}
+
 bool is_conditional_branch(OpcodeKind kind) {
     switch (kind) {
     case OpcodeKind::Beq: case OpcodeKind::Bne: case OpcodeKind::Beql: case OpcodeKind::Bnel:
@@ -83,7 +93,7 @@ std::set<std::uint32_t> collect_global_block_starts(const GuestMemory &memory,
             if (is_conditional_branch(decoded.kind)) {
                 const auto target = branch_target(pc, decoded);
                 if (is_executable_address(ranges, target)) starts.insert(target);
-                if (is_executable_address(ranges, pc + 8u)) starts.insert(pc + 8u);
+                if (!is_unconditional_beq(decoded) && is_executable_address(ranges, pc + 8u)) starts.insert(pc + 8u);
             } else if (decoded.kind == OpcodeKind::J) {
                 const auto target = direct_jump_target(pc, decoded);
                 if (is_executable_address(ranges, target)) starts.insert(target);
@@ -371,7 +381,10 @@ FunctionAnalysis analyze_function(std::uint32_t entry,
                 const std::uint32_t taken = branch_target(pc, decoded);
                 const std::uint32_t fallthrough = pc + 8u;
                 if (is_executable_address(ranges, taken) && queued_blocks.insert(taken).second) pending_blocks.push_back(taken);
-                if (is_executable_address(ranges, fallthrough) && queued_blocks.insert(fallthrough).second) pending_blocks.push_back(fallthrough);
+                if (!is_unconditional_beq(decoded) &&
+                    is_executable_address(ranges, fallthrough) && queued_blocks.insert(fallthrough).second) {
+                    pending_blocks.push_back(fallthrough);
+                }
                 break;
             }
 
@@ -417,11 +430,15 @@ FunctionAnalysis analyze_function(std::uint32_t entry,
 } // namespace
 
 bool is_executable_address(const std::vector<ExecutableRange> &ranges, std::uint32_t address) noexcept {
+    // Instruction fetch is word addressed. Reject unaligned seeds, branch
+    // targets and fallthroughs before they can reach the decoder or the
+    // dispatcher; an unaligned entry point is never valid for Allegrex.
+    if ((address & 3u) != 0u) return false;
     const auto it = std::upper_bound(ranges.begin(), ranges.end(), address,
         [](std::uint32_t value, const ExecutableRange &range) { return value < range.start; });
     if (it == ranges.begin()) return false;
     const auto &range = *std::prev(it);
-    return address >= range.start && address < range.end && (address & 3u) == 0u;
+    return address >= range.start && address < range.end;
 }
 
 ProgramAnalysis analyze_program(const Elf32Image &elf,
@@ -514,7 +531,10 @@ ProgramAnalysis analyze_program_linear(const Elf32Image &elf,
                 const std::uint32_t taken = branch_target(pc, decoded);
                 const std::uint32_t fallthrough = pc + 8u;
                 if (is_executable_address(program.executable_ranges, taken)) pending.push_back(taken);
-                if (is_executable_address(program.executable_ranges, fallthrough)) pending.push_back(fallthrough);
+                if (!is_unconditional_beq(decoded) &&
+                    is_executable_address(program.executable_ranges, fallthrough)) {
+                    pending.push_back(fallthrough);
+                }
                 break;
             }
             if (decoded.kind == OpcodeKind::J) {
