@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -162,6 +163,9 @@ Runtime::Runtime(std::uint32_t ram_size) : memory_(ram_size) {
             chain_depth_limit_ = static_cast<std::uint32_t>(value);
     }
     if (std::getenv("PSPRECOMP_NO_CHAIN") != nullptr) chain_depth_limit_ = 0u;
+    // First few overlay resolutions are logged.  Kept behind an environment
+    // switch so normal runs pay only one byte test per overlay dispatch.
+    overlay_trace_dispatch_ = std::getenv("PSPRECOMP_OVERLAY_TRACE_DISPATCH") != nullptr;
 }
 
 namespace {
@@ -401,8 +405,21 @@ const NidRegistry &Runtime::nids() const noexcept { return nids_; }
 
 void Runtime::register_function(std::uint32_t address, RecompiledFunction function, std::string name) {
     if (!function) throw Error("Attempted to register a null recompiled function");
-    functions_[address] = FunctionEntry{function, std::move(name)};
     const std::uint32_t c = memory_.canonical(address);
+    // Inside an overlay registrar every function in the module window belongs
+    // to that overlay, even when it shares addresses with another module that
+    // occupies the same load window.  Keeping these entries out of functions_
+    // is what makes a reload of the window safe: a stale global entry would
+    // otherwise remain resolvable by PC after the guest has replaced the code.
+    if (!overlay_registration_stack_.empty()) {
+        auto overlay = overlays_.find(overlay_registration_stack_.back());
+        if (overlay != overlays_.end() && c >= overlay->second.base &&
+            c - overlay->second.base < overlay->second.size) {
+            overlay->second.functions[c] = FunctionEntry{function, std::move(name)};
+            return;
+        }
+    }
+    functions_[address] = FunctionEntry{function, std::move(name)};
     if ((c & 3u) != 0u || c < GuestMemory::kPhysicalBase) return;
 
     // The direct table covers only the window that actually holds registered
@@ -454,6 +471,32 @@ void Runtime::register_function(std::uint32_t address, RecompiledFunction functi
 
 Runtime::RecompiledFunction Runtime::lookup_function(std::uint32_t address) const noexcept {
     const std::uint32_t c = memory_.canonical(address);
+    if (!active_overlays_.empty()) {
+        const OverlayId overlay = active_overlay_id(c);
+        if (overlay >= 0) {
+            const auto module = overlays_.find(overlay);
+            if (module != overlays_.end()) {
+                const auto found = module->second.functions.find(c);
+                if (found != module->second.functions.end()) {
+                    // Counting/logging is diagnostic only: production dispatch
+                    // stays a single bool test per overlay resolution.
+                    if (overlay_trace_dispatch_) {
+                        const std::uint64_t count = ++overlay_dispatch_counts_[overlay];
+                        if (count <= 4u) {
+                            std::fprintf(stderr,
+                                         "[ovl-dispatch] overlay=%d pc=0x%08X name=%s\n",
+                                         overlay, c, found->second.name.c_str());
+                        }
+                    }
+                    return found->second.function;
+                }
+            }
+            // The active module in this window was translated without this
+            // entry.  Do not fall back to functions_: it may still hold the
+            // module that used the window before the last mount.
+            return nullptr;
+        }
+    }
     const std::uint32_t delta = c - direct_base_;
     if ((delta & 3u) == 0u) {
         const std::size_t index = static_cast<std::size_t>(delta) / 4u;
@@ -466,6 +509,9 @@ Runtime::RecompiledFunction Runtime::lookup_function(std::uint32_t address) cons
 Runtime::RecompiledFunction Runtime::lookup_generated_unit(std::uint32_t address) const noexcept {
     if (!generated_unit_layout_valid_ || generated_unit_span_ == 0u) return nullptr;
     const std::uint32_t c = memory_.canonical(address);
+    // Overlay windows can numerically fall inside the dense EBOOT unit table;
+    // never let a stale/adjacent unit shadow the overlay dispatcher.
+    if (!active_overlays_.empty() && active_overlay_id(c) >= 0) return nullptr;
     if (c < generated_unit_base_) return nullptr;
     const std::uint32_t delta = c - generated_unit_base_;
     const std::size_t unit_index = generated_unit_span_ == 16384u
@@ -476,6 +522,18 @@ Runtime::RecompiledFunction Runtime::lookup_generated_unit(std::uint32_t address
 }
 
 const Runtime::FunctionEntry *Runtime::lookup_entry(std::uint32_t address) const noexcept {
+    if (!active_overlays_.empty()) {
+        const std::uint32_t c = memory_.canonical(address);
+        const OverlayId overlay = active_overlay_id(c);
+        if (overlay >= 0) {
+            const auto module = overlays_.find(overlay);
+            if (module != overlays_.end()) {
+                const auto found = module->second.functions.find(c);
+                if (found != module->second.functions.end()) return &found->second;
+            }
+            return nullptr;
+        }
+    }
     const auto found = functions_.find(address);
     return found != functions_.end() ? &found->second : nullptr;
 }
@@ -495,6 +553,172 @@ void Runtime::register_hle(std::string library, std::uint32_t nid, HleFunction f
 
 bool Runtime::has_function(std::uint32_t address) const { return lookup_function(address) != nullptr; }
 std::size_t Runtime::function_count() const noexcept { return functions_.size(); }
+
+// ---- overlay dispatch -------------------------------------------------
+
+Runtime::OverlayId Runtime::active_overlay_id(std::uint32_t canonical_pc) const noexcept {
+    // active_overlays_ is kept sorted and non-overlapping by activate_overlay.
+    const auto it = std::upper_bound(
+        active_overlays_.begin(), active_overlays_.end(), canonical_pc,
+        [](std::uint32_t value, const OverlayWindow &window) { return value < window.begin; });
+    if (it == active_overlays_.begin()) return -1;
+    const OverlayWindow &window = *(it - 1);
+    return canonical_pc >= window.begin && canonical_pc < window.end ? window.id : -1;
+}
+
+bool Runtime::register_overlay(OverlayId id, std::uint32_t base, std::uint32_t size) {
+    if (id < 0 || size == 0u) return false;
+    const std::uint32_t canonical_base = memory_.canonical(base);
+    if (canonical_base < GuestMemory::kPhysicalBase) return false;
+    if (!memory_.contains(canonical_base, size)) return false;
+    const auto found = overlays_.find(id);
+    if (found != overlays_.end()) {
+        if (found->second.base == canonical_base && found->second.size == size) return true;
+        // Same id, different window: the old entries are meaningless now.
+        if (found->second.active) deactivate_overlay(id);
+        found->second.base = canonical_base;
+        found->second.size = size;
+        found->second.functions.clear();
+        return true;
+    }
+    OverlayModule module;
+    module.base = canonical_base;
+    module.size = size;
+    overlays_.emplace(id, std::move(module));
+    return true;
+}
+
+void Runtime::unregister_overlay(OverlayId id) {
+    deactivate_overlay(id);
+    overlays_.erase(id);
+    overlay_dispatch_counts_.erase(id);
+}
+
+bool Runtime::begin_overlay_registration(OverlayId id) {
+    if (overlays_.find(id) == overlays_.end()) return false;
+    overlay_registration_stack_.push_back(id);
+    return true;
+}
+
+void Runtime::end_overlay_registration() {
+    if (!overlay_registration_stack_.empty()) overlay_registration_stack_.pop_back();
+}
+
+bool Runtime::activate_overlay(OverlayId id) {
+    const auto module = overlays_.find(id);
+    if (module == overlays_.end()) return false;
+    if (module->second.active) return true;
+    const std::uint64_t begin = module->second.base;
+    const std::uint64_t end = begin + module->second.size;
+    // Only one module can be mapped in a load window.  Activating a module
+    // over the window used by another one implicitly unmounts the previous
+    // module, which is exactly what the guest loader does when it reuses an
+    // address range.
+    for (auto it = active_overlays_.begin(); it != active_overlays_.end();) {
+        if (static_cast<std::uint64_t>(it->begin) < end && begin < static_cast<std::uint64_t>(it->end)) {
+            const auto previous = overlays_.find(it->id);
+            if (previous != overlays_.end()) previous->second.active = false;
+            if (std::getenv("PSPRECOMP_OVERLAY_LOG"))
+                std::fprintf(stderr, "[ovl] desactiva overlay=%d (ventana 0x%08X)\n",
+                             it->id, it->begin);
+            it = active_overlays_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    const OverlayWindow window{module->second.base,
+                               static_cast<std::uint32_t>(end), id};
+    const auto position = std::upper_bound(
+        active_overlays_.begin(), active_overlays_.end(), window.begin,
+        [](std::uint32_t value, const OverlayWindow &other) { return value < other.begin; });
+    active_overlays_.insert(position, window);
+    module->second.active = true;
+    if (std::getenv("PSPRECOMP_OVERLAY_LOG"))
+        std::fprintf(stderr, "[ovl] activa overlay=%d base=0x%08X size=0x%X funcs=%zu\n",
+                     id, window.begin, module->second.size,
+                     module->second.functions.size());
+    return true;
+}
+
+void Runtime::deactivate_overlay(OverlayId id) {
+    const auto module = overlays_.find(id);
+    if (module != overlays_.end() && module->second.active) module->second.active = false;
+    for (auto it = active_overlays_.begin(); it != active_overlays_.end();) {
+        it = it->id == id ? active_overlays_.erase(it) : it + 1;
+    }
+}
+
+bool Runtime::overlay_active(OverlayId id) const noexcept {
+    const auto module = overlays_.find(id);
+    return module != overlays_.end() && module->second.active;
+}
+
+Runtime::OverlayId Runtime::overlay_id_at(std::uint32_t pc) const noexcept {
+    if (active_overlays_.empty()) return -1;
+    return active_overlay_id(memory_.canonical(pc));
+}
+
+Runtime::RecompiledFunction Runtime::lookup_overlay(OverlayId id, std::uint32_t pc) const noexcept {
+    const auto module = overlays_.find(id);
+    if (module == overlays_.end()) return nullptr;
+    const std::uint32_t canonical_pc = memory_.canonical(pc);
+    const auto found = module->second.functions.find(canonical_pc);
+    return found != module->second.functions.end() ? found->second.function : nullptr;
+}
+
+std::uint32_t Runtime::overlay_base(OverlayId id) const noexcept {
+    const auto module = overlays_.find(id);
+    return module != overlays_.end() ? module->second.base : 0u;
+}
+
+std::uint32_t Runtime::overlay_size(OverlayId id) const noexcept {
+    const auto module = overlays_.find(id);
+    return module != overlays_.end() ? module->second.size : 0u;
+}
+
+std::size_t Runtime::overlay_function_count(OverlayId id) const noexcept {
+    const auto module = overlays_.find(id);
+    return module != overlays_.end() ? module->second.functions.size() : 0u;
+}
+
+bool Runtime::overlay_common_pc(OverlayId first, OverlayId second,
+                                std::uint32_t *pc) const noexcept {
+    if (pc == nullptr) return false;
+    const auto left = overlays_.find(first);
+    const auto right = overlays_.find(second);
+    if (left == overlays_.end() || right == overlays_.end()) return false;
+    const auto &small = left->second.functions.size() <= right->second.functions.size()
+        ? left->second.functions : right->second.functions;
+    const auto &large = left->second.functions.size() <= right->second.functions.size()
+        ? right->second.functions : left->second.functions;
+    for (const auto &entry : small) {
+        if (large.find(entry.first) != large.end()) {
+            *pc = entry.first;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Runtime::overlay_unique_pc(OverlayId first, OverlayId other,
+                                std::uint32_t *pc) const noexcept {
+    if (pc == nullptr) return false;
+    const auto left = overlays_.find(first);
+    const auto right = overlays_.find(other);
+    if (left == overlays_.end() || right == overlays_.end()) return false;
+    for (const auto &entry : left->second.functions) {
+        if (right->second.functions.find(entry.first) == right->second.functions.end()) {
+            *pc = entry.first;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::uint64_t Runtime::overlay_dispatch_count(OverlayId id) const noexcept {
+    const auto found = overlay_dispatch_counts_.find(id);
+    return found != overlay_dispatch_counts_.end() ? found->second : 0u;
+}
 
 void Runtime::set_game_root(std::filesystem::path root) { game_root_ = std::filesystem::weakly_canonical(std::move(root)); }
 const std::filesystem::path &Runtime::game_root() const noexcept { return game_root_; }

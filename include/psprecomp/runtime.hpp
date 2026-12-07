@@ -90,6 +90,67 @@ public:
     [[nodiscard]] bool has_function(std::uint32_t address) const;
     [[nodiscard]] std::size_t function_count() const noexcept;
 
+    // ------------------------------------------------------------------
+    // Overlay code dispatch: resolution by (overlay id, pc).
+    //
+    // Some titles keep code modules ("overlays") in an archive and load them
+    // on demand into load windows that are reused by different modules.  A
+    // single global `address -> function` map is wrong for them: after a second
+    // module is copied over the same window, a PC-only lookup would keep
+    // returning the first module's translated code.
+    //
+    // Usage (host):
+    //   register_overlay(id, base, size);      // declare the module window
+    //   begin_overlay_registration(id);        // scope the AOT registrar...
+    //   registrar_overlay_aot(rt, "game");     // ...it calls register_function
+    //   end_overlay_registration();
+    //   activate_overlay(id);                  // on mount
+    //   deactivate_overlay(id);                // on unmount (optional; a new
+    //                                          // activation over the same
+    //                                          // window deactivates the old)
+    //
+    // While a registration is in progress, register_function() entries that
+    // fall inside that overlay's window go to the overlay table and are NOT
+    // written to the global map.  activate_overlay() makes the window visible
+    // to the normal dispatcher; lookup_overlay() reads an overlay table
+    // directly.  If no active overlay covers a PC the dispatcher falls back to
+    // the global map exactly as before, so the EBOOT and non-overlay code keep
+    // their current behaviour.  Inside an active overlay window resolution is
+    // exclusive: a missing entry is a miss, never the previous module's code.
+    //
+    // IDs are chosen by the host (any positive value; negative values are
+    // rejected).  register_overlay() is idempotent for the same id/window.
+    using OverlayId = std::int32_t;
+    bool register_overlay(OverlayId id, std::uint32_t base, std::uint32_t size);
+    void unregister_overlay(OverlayId id);
+    bool begin_overlay_registration(OverlayId id);
+    void end_overlay_registration();
+    bool activate_overlay(OverlayId id);
+    void deactivate_overlay(OverlayId id);
+    [[nodiscard]] bool overlay_active(OverlayId id) const noexcept;
+    // Overlay owning `pc` in the current mount state, or -1.
+    [[nodiscard]] OverlayId overlay_id_at(std::uint32_t pc) const noexcept;
+    [[nodiscard]] RecompiledFunction lookup_overlay(OverlayId id, std::uint32_t pc) const noexcept;
+    // The exact function the dispatcher would run for this PC right now
+    // (active overlay table first, then the global EBOOT table). Diagnostics
+    // and mount self-tests use it to prove which module owns a shared window.
+    [[nodiscard]] RecompiledFunction resolve_function(std::uint32_t pc) const noexcept {
+        return lookup_function(pc);
+    }
+    [[nodiscard]] std::uint32_t overlay_base(OverlayId id) const noexcept;
+    [[nodiscard]] std::uint32_t overlay_size(OverlayId id) const noexcept;
+    [[nodiscard]] std::size_t overlay_function_count(OverlayId id) const noexcept;
+    // Diagnostics for a reused load window: first canonical PC present in both
+    // overlay tables.  Returns false when the two modules share no entry.
+    [[nodiscard]] bool overlay_common_pc(OverlayId first, OverlayId second,
+                                         std::uint32_t *pc) const noexcept;
+    // Diagnostics: first PC present in `first` but absent from `other`.
+    [[nodiscard]] bool overlay_unique_pc(OverlayId first, OverlayId other,
+                                         std::uint32_t *pc) const noexcept;
+    // Number of outer-plus-chained resolutions served from this overlay's
+    // table.  Diagnostics for "the dispatcher really used overlay N".
+    [[nodiscard]] std::uint64_t overlay_dispatch_count(OverlayId id) const noexcept;
+
     void set_game_root(std::filesystem::path root);
     [[nodiscard]] const std::filesystem::path &game_root() const noexcept;
     [[nodiscard]] std::filesystem::path translate_path(const std::string &psp_path) const;
@@ -263,6 +324,23 @@ private:
         std::string name;
     };
 
+    // Overlay tables live apart from functions_/direct_functions_ so a second
+    // module mounted in the same window cannot overwrite or inherit the first
+    // module's entries.
+    struct OverlayModule {
+        std::uint32_t base{};
+        std::uint32_t size{};
+        bool active{};
+        std::unordered_map<std::uint32_t, FunctionEntry> functions;  // keyed by canonical PC
+    };
+    struct OverlayWindow {
+        std::uint32_t begin{};
+        std::uint32_t end{};
+        OverlayId id{-1};
+    };
+    // Id of the active overlay whose window contains a canonical PC, or -1.
+    [[nodiscard]] OverlayId active_overlay_id(std::uint32_t canonical_pc) const noexcept;
+
     struct TransparentStringHash {
         using is_transparent = void;
         std::size_t operator()(std::string_view value) const noexcept {
@@ -291,6 +369,16 @@ private:
     NidRegistry nids_;
     AllegrexContext cpu_;
     std::unordered_map<std::uint32_t, FunctionEntry> functions_;
+    // Overlay state.  `active_overlays_` is sorted by begin address and stays
+    // empty for titles (and for the EBOOT phase of titles with overlays), so
+    // the normal dispatch path only pays one predictable emptiness check.
+    std::unordered_map<OverlayId, OverlayModule> overlays_;
+    std::vector<OverlayWindow> active_overlays_;
+    // Overlays whose registrar is currently running (register_function is
+    // routed to the innermost one; the stack keeps nested scopes honest).
+    std::vector<OverlayId> overlay_registration_stack_;
+    mutable std::unordered_map<OverlayId, std::uint64_t> overlay_dispatch_counts_;
+    bool overlay_trace_dispatch_{};
     // Direct PC table, covering only the registered code window rather than all
     // of guest RAM.  direct_base_ is its 1 MiB-aligned first canonical address.
     std::vector<RecompiledFunction> direct_functions_;
