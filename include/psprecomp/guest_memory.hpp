@@ -237,6 +237,8 @@ public:
     void store_word_left(std::uint32_t address, std::uint32_t value);
     void store_word_right(std::uint32_t address, std::uint32_t value);
     void memory_barrier() const noexcept;
+    // Si true, lecturas fuera de RAM devuelven 0 y escrituras se ignoran (como PPSSPP).
+    static inline bool tolerate_invalid = false;
     void copy_in(std::uint32_t address, std::span<const std::uint8_t> data);
     void copy_out(std::uint32_t address, std::span<std::uint8_t> data) const;
     void zero(std::uint32_t address, std::size_t length);

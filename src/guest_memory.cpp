@@ -306,6 +306,7 @@ const std::uint8_t *GuestMemory::raw_pointer(std::uint32_t address, std::size_t 
 }
 
 std::uint8_t GuestMemory::load8(std::uint32_t address) const {
+    if (tolerate_invalid && !contains(address, 1u)) return 0u;
     const auto r = resolve(address, 1u);
     return region_bytes(r.region)[r.offset];
 }
@@ -330,6 +331,7 @@ std::uint32_t GuestMemory::load_word_right(std::uint32_t address, std::uint32_t 
     return (existing & (0xFFFFFF00u << (24u - shift))) | (memory_word >> shift);
 }
 void GuestMemory::store8(std::uint32_t address, std::uint8_t value) {
+    if (tolerate_invalid && !contains(address, 1u)) return;
     const auto r = resolve(address, 1u);
     auto &data = region_bytes(r.region);
     const std::uint8_t old = data[r.offset];
@@ -340,6 +342,7 @@ void GuestMemory::store16(std::uint32_t address, std::uint16_t value) {
     const std::uint16_t old = load16(address);
     log_write_watch(address, 2u, "store16", old, value);
     const auto write_byte = [this](std::uint32_t byte_address, std::uint8_t byte) {
+        if (tolerate_invalid && !contains(byte_address, 1u)) return;
         const auto r = resolve(byte_address, 1u);
         region_bytes(r.region)[r.offset] = byte;
     };
@@ -350,6 +353,7 @@ void GuestMemory::store32(std::uint32_t address, std::uint32_t value) {
     const std::uint32_t old = load32(address);
     log_write_watch(address, 4u, "store32", old, value);
     const auto write_byte = [this](std::uint32_t byte_address, std::uint8_t byte) {
+        if (tolerate_invalid && !contains(byte_address, 1u)) return;
         const auto r = resolve(byte_address, 1u);
         region_bytes(r.region)[r.offset] = byte;
     };
