@@ -23,6 +23,8 @@ std::uint64_t g_runtime_thread_switch_generation_fast = 0u;
 namespace {
 using RuntimePostImportHook = void (*)(Runtime &, AllegrexContext &);
 RuntimePostImportHook g_post_import_hook = nullptr;
+using RuntimePreImportHook = void (*)(Runtime &, AllegrexContext &, std::string_view, std::uint32_t);
+RuntimePreImportHook g_pre_import_hook = nullptr;
 std::int32_t g_runtime_thread_uid = -1;
 std::array<char, 64> g_runtime_thread_name{};
 std::uint32_t g_runtime_dispatch_pc = 0u;
@@ -115,6 +117,7 @@ void set_runtime_post_chained_call_hook(RuntimePostChainedCallHook hook) noexcep
 }
 
 void set_runtime_post_import_hook(RuntimePostImportHook hook) noexcept { g_post_import_hook = hook; }
+void set_runtime_pre_import_hook(RuntimePreImportHook hook) noexcept { g_pre_import_hook = hook; }
 void set_runtime_thread_identity(std::int32_t uid, const std::string &name) noexcept {
     if (uid != g_runtime_thread_uid) ++g_runtime_thread_switch_generation_fast;
     g_runtime_thread_uid = uid;
@@ -1403,6 +1406,7 @@ void Runtime::invoke_import_cached(std::uint32_t slot, std::string_view library,
         import_bindings_[slot] = bound;
     }
 
+    if (g_pre_import_hook != nullptr) g_pre_import_hook(*this, ctx, library, nid);
     (*bound)(*this, ctx);
     if (!stopped_ && g_post_import_hook != nullptr) g_post_import_hook(*this, ctx);
 }
@@ -1422,6 +1426,7 @@ void Runtime::invoke_import(std::string_view library, std::uint32_t nid, Allegre
         stop("Missing HLE import " + library_name + "::" + name);
         return;
     }
+    if (g_pre_import_hook != nullptr) g_pre_import_hook(*this, ctx, library, nid);
     function_it->second(*this, ctx);
     if (!stopped_ && g_post_import_hook != nullptr) g_post_import_hook(*this, ctx);
 }
