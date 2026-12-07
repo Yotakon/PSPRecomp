@@ -302,12 +302,33 @@ void collect_relocated_data_code_pointers(const Elf32Image &elf,
                                           std::uint32_t load_base,
                                           const std::vector<ExecutableRange> &ranges,
                                           std::map<std::uint32_t, std::string> &seeds) {
+    // Code sections by section header (SHF_EXECINSTR). PSP ELFs often pack .text
+    // and .data into a single RWX PT_LOAD, so the segment flags alone cannot
+    // separate them; switch jump tables live in the data part and their `jr`
+    // targets would otherwise have no block entry (runtime "not recompiled").
+    std::vector<ExecutableRange> code_sections;
+    for (const auto &section : elf.sections()) {
+        if ((section.flags & 4u) == 0u || section.size == 0u) continue;
+        const std::uint32_t start = elf.section_runtime_address(section, load_base);
+        code_sections.push_back({start, start + section.size});
+    }
+    const auto in_code_section = [&](std::uint32_t address) {
+        for (const auto &r : code_sections) {
+            if (address >= r.start && address < r.end) return true;
+        }
+        return false;
+    };
     for (std::size_t i = 0; i < elf.segments().size(); ++i) {
         const auto &segment = elf.segments()[i];
-        if (segment.type != 1u || (segment.flags & 1u) != 0u || segment.file_size < 4u) continue;
+        if (segment.type != 1u || segment.file_size < 4u) continue;
+        const bool segment_is_code = (segment.flags & 1u) != 0u;
+        // A code segment without section headers cannot be split: keep the old
+        // behaviour (skip it) instead of treating instructions as pointers.
+        if (segment_is_code && code_sections.empty()) continue;
         const std::uint32_t start = elf.segment_runtime_address(i, load_base);
         const std::uint32_t size = segment.file_size & ~3u;
         for (std::uint32_t offset = 0u; offset < size; offset += 4u) {
+            if (segment_is_code && in_code_section(start + offset)) continue;
             add_seed(seeds, ranges, memory.load32(start + offset), "relocated_data_code_pointer");
         }
     }
