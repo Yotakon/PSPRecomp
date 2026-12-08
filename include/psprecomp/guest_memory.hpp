@@ -49,7 +49,12 @@ public:
     // from 234 separate translation units, where an out-of-line accessor is a
     // real call into psprecomp_core.
     [[nodiscard]] static constexpr std::uint32_t canonical(std::uint32_t address) noexcept {
-        return address & 0x1FFFFFFFu;
+        const std::uint32_t c = address & 0x1FFFFFFFu;
+        // Scratchpad (16 KiB en 0x00010000): se aliasa justo tras los 32 MiB de
+        // RAM (0x0A000000), donde el constructor reserva 16 KiB extra. Los
+        // caminos rapidos AOT no lo ven (limites = RAM real) y caen en los lentos.
+        if ((c & 0x1FFFC000u) == 0x00010000u) return 0x0A000000u + (c & 0x3FFFu);
+        return c;
     }
     [[nodiscard]] bool contains(std::uint32_t address, std::size_t length = 1u) const noexcept;
 

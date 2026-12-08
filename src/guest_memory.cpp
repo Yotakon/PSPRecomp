@@ -70,7 +70,7 @@ void log_write_watch(std::uint32_t address, std::size_t length, const char *oper
 }
 
 GuestMemory::GuestMemory(std::uint32_t size_bytes)
-    : vram_(kVramSize, 0u), bytes_(size_bytes, 0u), write_watch_enabled_(std::getenv("PSPRECOMP_WATCH_WRITE") != nullptr) {
+    : vram_(kVramSize, 0u), bytes_(size_bytes + 0x4000u, 0u), write_watch_enabled_(std::getenv("PSPRECOMP_WATCH_WRITE") != nullptr) {
     if (size_bytes != 32u * 1024u * 1024u && size_bytes != 64u * 1024u * 1024u) {
         throw Error("PSP RAM size must be 32 MiB or 64 MiB");
     }
@@ -82,7 +82,7 @@ GuestMemory::GuestMemory(std::uint32_t size_bytes)
     ram_limit32_ = size_bytes - 4u;
 }
 
-std::uint32_t GuestMemory::size() const noexcept { return static_cast<std::uint32_t>(bytes_.size()); }
+std::uint32_t GuestMemory::size() const noexcept { return static_cast<std::uint32_t>(bytes_.size() - 0x4000u); }
 std::uint32_t GuestMemory::vram_size() const noexcept { return static_cast<std::uint32_t>(vram_.size()); }
 
 bool GuestMemory::is_vram_window(std::uint32_t canonical_address) const noexcept {
