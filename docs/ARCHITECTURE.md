@@ -28,10 +28,14 @@ The profile boundary is intentional. Optimizations that are valid because of a m
 Guest functions are emitted ahead of time as C++ and registered at their guest addresses. Generated units may chain directly when the runtime can prove that the target has not been replaced by an import/HLE/host override. Visibility boundaries materialize cached architectural state before host code or scheduling can inspect or replace the guest context.
 
 `psp_recomp --auto` partitions the executable **one unit per guest function
-seed**: unit `i` is `[seed_i, seed_{i+1})`, and the runtime resolves guest PCs
-through a 512-byte page table with an exact per-PC fallback (several functions
-can share a page). See `docs/AOT_PARTITIONING.md` for the invariants, the
-`auto_codegen_report.json` coverage fields and the measured compile times.
+seed** (`[seed_i, seed_{i+1})`) but groups many units into a few `generated_part_*.cpp`
+files (~3 MB of source each). Each unit keeps its own `psp_func_<addr>` wrapper,
+`psp_body_<addr>` dense entry and address-based registration. The runtime
+resolves guest PCs through a two-level 512-byte page index (units starting in the
+page plus the spanning predecessor) with the exact per-PC table as a diagnostic
+fallback. See `docs/AOT_PARTITIONING.md` for the invariants, the
+`auto_codegen_report.json` coverage/dispatch fields and the measured compile
+times.
 
 ## Native fast paths
 

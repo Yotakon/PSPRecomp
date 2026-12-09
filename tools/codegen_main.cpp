@@ -20,6 +20,7 @@
 #include <string_view>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__ANDROID__)
@@ -849,31 +850,64 @@ std::string branch_condition(const psprecomp::DecodedInstruction &d) {
     }
 }
 
-std::string generated_unit_cpp_name(std::uint32_t unit) {
+// Generated symbols are address based so a single function can be found,
+// breakpointed, recompiled or replaced without knowing its index in the
+// corpus: psp_func_<addr> is the dispatchable outer wrapper and
+// psp_body_<addr> is the dense-entry body it calls.  Overlay modules keep the
+// same shape with their slug inserted (psp_func_memorycard_08AB5ED8).
+std::string generated_symbol(const char *prefix, const std::string &slug,
+                             std::uint32_t address) {
     std::ostringstream name;
-    name << "recomp_unit_" << std::setfill('0') << std::setw(4) << unit;
+    name << prefix;
+    if (!slug.empty()) name << slug << '_';
+    name << psprecomp::hex32(address).substr(2);
     return name.str();
 }
 
-std::string generated_unit_cpp_entry_name(std::uint32_t unit) {
-    return generated_unit_cpp_name(unit) + "_entry";
+std::string generated_unit_cpp_name(const std::string &slug, std::uint32_t address) {
+    return generated_symbol("psp_func_", slug, address);
+}
+
+std::string generated_unit_cpp_entry_name(const std::string &slug, std::uint32_t address) {
+    return generated_symbol("psp_body_", slug, address);
+}
+
+std::string generated_part_file_name(std::size_t part) {
+    std::ostringstream name;
+    name << "generated_part_" << std::setfill('0') << std::setw(4) << part << ".cpp";
+    return name.str();
+}
+
+std::string generated_part_register_name(const std::string &slug, std::size_t part) {
+    std::ostringstream name;
+    name << "register_generated_part_";
+    if (!slug.empty()) name << slug << '_';
+    name << std::setfill('0') << std::setw(4) << part;
+    return name.str();
 }
 
 std::string direct_unit_chain_expression(
     std::uint32_t unit, std::uint32_t target,
     const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids,
-    std::set<std::uint32_t> *referenced_units) {
+    std::set<std::uint32_t> *referenced_units,
+    const std::vector<std::uint32_t> *unit_starts,
+    const std::string &slug) {
     if (referenced_units != nullptr) referenced_units->insert(unit);
-    if (direct_entry_ids != nullptr) {
-        const auto found = direct_entry_ids->find(target);
-        if (found != direct_entry_ids->end() && found->second != 0u) {
-            return "rt.invoke_chained_direct<&" + generated_unit_cpp_entry_name(unit) + ", " +
-                std::to_string(unit) + "u, " + std::to_string(found->second) + "u, " +
-                psprecomp::hex32(target) + "u>(ctx, &aot_mem)";
+    if (unit_starts != nullptr && unit < unit_starts->size()) {
+        const std::uint32_t unit_address = (*unit_starts)[unit];
+        if (direct_entry_ids != nullptr) {
+            const auto found = direct_entry_ids->find(target);
+            if (found != direct_entry_ids->end() && found->second != 0u) {
+                return "rt.invoke_chained_direct<&" +
+                    generated_unit_cpp_entry_name(slug, unit_address) + ", " +
+                    std::to_string(unit) + "u, " + std::to_string(found->second) + "u, " +
+                    psprecomp::hex32(target) + "u>(ctx, &aot_mem)";
+            }
         }
+        return "rt.invoke_chained_direct<&" + generated_unit_cpp_name(slug, unit_address) +
+            ", " + std::to_string(unit) + "u>(ctx, &aot_mem)";
     }
-    return "rt.invoke_chained_direct<&" + generated_unit_cpp_name(unit) + ", " +
-        std::to_string(unit) + "u>(ctx, &aot_mem)";
+    return "false";
 }
 
 struct GeneratedFunctionInput {
@@ -893,6 +927,9 @@ struct GeneratedFunctionInput {
     // fichero generado declara solo esas entradas: incluir generated_units.hpp
     // (una declaracion por unidad, ~1,9 MB) costaba ~3 s de compilacion por TU.
     std::set<std::uint32_t> *referenced_units{};
+    // Prefijo de modulo para overlays ("" en el EBOOT). Mantiene los simbolos
+    // unicos cuando varios overlays comparten ventana de carga.
+    const std::string *symbol_slug{};
 };
 
 constexpr std::uint32_t kNoGeneratedUnit = 0xFFFFFFFFu;
@@ -935,7 +972,9 @@ void emit_target(std::ostringstream &body, std::uint32_t target,
     if (unit != kNoGeneratedUnit && direct_entry) {
         body << indent << "(void)"
              << direct_unit_chain_expression(unit, target, function.direct_entry_ids,
-                                             function.referenced_units)
+                                             function.referenced_units,
+                                             function.unit_starts,
+                                             *function.symbol_slug)
              << "; return;\n";
     } else {
         body << indent << "ctx.pc = " << psprecomp::hex32(target)
@@ -945,7 +984,8 @@ void emit_target(std::ostringstream &body, std::uint32_t target,
 
 std::string emit_function_source(const GeneratedFunctionInput &function,
                                  const psprecomp::GuestMemory &memory,
-                                 const std::string &cpp_name) {
+                                 const std::string &cpp_name,
+                                 const std::string &entry_name) {
     std::ostringstream body;
 
     // Unit entry dispatch.  A `switch (ctx.pc)` over several hundred sparse
@@ -978,7 +1018,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
         }
         body << "\n};\n";
 
-        body << "void " << cpp_name << "_entry(Runtime &rt, AllegrexContext &ctx, std::uint16_t direct_entry_id, GuestMemory::AotFastView &aot_mem) {\n"
+        body << "void " << entry_name << "(Runtime &rt, AllegrexContext &ctx, std::uint16_t direct_entry_id, GuestMemory::AotFastView &aot_mem) {\n"
              << "    std::uint32_t jump_target = 0u;\n"
              << "    std::uint32_t local_transfers = 0u;\n"
              << "    std::uint32_t local_pc = ctx.pc;\n"
@@ -1007,7 +1047,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
              << "    }\n"
              << "    }\n";
     } else {
-        body << "void " << cpp_name << "_entry(Runtime &rt, AllegrexContext &ctx, std::uint16_t direct_entry_id, GuestMemory::AotFastView &aot_mem) {\n"
+        body << "void " << entry_name << "(Runtime &rt, AllegrexContext &ctx, std::uint16_t direct_entry_id, GuestMemory::AotFastView &aot_mem) {\n"
              << "    std::uint32_t jump_target = 0u;\n"
              << "    std::uint32_t local_transfers = 0u;\n"
              << "    std::uint32_t local_pc = ctx.pc;\n"
@@ -1108,14 +1148,14 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                         if (function.entry_labels.contains(return_pc)) {
                             body << "    if (";
                             if (direct_unit)
-                                body << direct_unit_chain_expression(target_unit, target, function.direct_entry_ids, function.referenced_units);
+                                body << direct_unit_chain_expression(target_unit, target, function.direct_entry_ids, function.referenced_units, function.unit_starts, *function.symbol_slug);
                             else
                                 body << "rt.invoke_chained_call(ctx, &aot_mem)";
                             body << " && ctx.pc == " << psprecomp::hex32(return_pc)
                                  << "u) goto L_" << psprecomp::hex32(return_pc).substr(2) << ";\n";
                         } else {
                             if (direct_unit)
-                                body << "    (void)" << direct_unit_chain_expression(target_unit, target, function.direct_entry_ids, function.referenced_units) << ";\n";
+                                body << "    (void)" << direct_unit_chain_expression(target_unit, target, function.direct_entry_ids, function.referenced_units, function.unit_starts, *function.symbol_slug) << ";\n";
                             else
                                 body << "    (void)rt.invoke_chained_call(ctx, &aot_mem);\n";
                         }
@@ -1180,7 +1220,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
     body << "}\n\n";
     body << "void " << cpp_name << "(Runtime &rt, AllegrexContext &ctx) {\n"
          << "    auto aot_mem = rt.memory().aot_fast_view();\n"
-         << "    " << cpp_name << "_entry(rt, ctx, 0u, aot_mem);\n}\n\n";
+         << "    " << entry_name << "(rt, ctx, 0u, aot_mem);\n}\n\n";
     return body.str();
 }
 
@@ -1227,7 +1267,8 @@ int generate_manual(const std::filesystem::path &elf_path,
             const auto decoded = psprecomp::decode_allegrex(memory.load32(pc));
             pc += decoded.has_delay_slot() ? 8u : 4u;
         }
-        out << emit_function_source(input, memory, safe_name(input.name, input.address));
+        const std::string cpp_name = safe_name(input.name, input.address);
+        out << emit_function_source(input, memory, cpp_name, cpp_name + "_entry");
         generated.push_back(std::move(input));
     }
 
@@ -1614,7 +1655,10 @@ int generate_auto(const std::filesystem::path &elf_path,
                   const std::filesystem::path &output_dir,
                   std::uint32_t load_base,
                   std::uint32_t span_argument,
-                  const std::filesystem::path &seeds_path = {}) {
+                  const std::filesystem::path &seeds_path = {},
+                  int parts_argument = 0,
+                  std::size_t part_bytes_target = 3u * 1024u * 1024u,
+                  std::string symbol_slug = {}) {
     const auto elf = psprecomp::Elf32Image::from_file(elf_path);
     psprecomp::GuestMemory memory;
     (void)elf.load_and_relocate(memory, load_base);
@@ -1829,43 +1873,50 @@ int generate_auto(const std::filesystem::path &elf_path,
         for (const auto label : unit.entries) direct_entry_ids[label] = id++;
     }
 
-    // External declarations let fixed cross-unit edges become native direct
-    // calls. Under MSVC /GL + /LTCG the linker can optimize across these TUs
-    // instead of forcing every known edge through a function-pointer branch.
-    // El encabezado se sigue emitiendo (documentacion/herramientas), pero cada
-    // unidad declara localmente solo sus destinos: incluirlo entero cuesta ~3 s
-    // por TU con una unidad por funcion.
-    const auto units_header_path = output_dir / "generated_units.hpp";
-    std::ostringstream units_header;
-    units_header << "#pragma once\n\n#include <cstdint>\n#include \"psprecomp/guest_memory.hpp\"\n\nnamespace psprecomp {\nclass Runtime;\nstruct AllegrexContext;\n";
-    for (std::size_t index = 0u; index < units.size(); ++index) {
-        units_header << "void " << generated_unit_cpp_name(index)
-                     << "(Runtime &, AllegrexContext &);\n";
-        units_header << "void " << generated_unit_cpp_entry_name(index)
-                     << "(Runtime &, AllegrexContext &, std::uint16_t, GuestMemory::AotFastView &);\n";
-    }
-    units_header << "} // namespace psprecomp\n";
-    (void)write_text_if_changed(units_header_path, units_header.str());
-
-    std::set<std::filesystem::path> expected_cpp;
-    std::size_t rewritten_units = 0u;
-    std::size_t registered_entries = 0u;
-    std::size_t unit_index = 0u;
-    for (const auto &unit : units) {
-        const std::size_t index = unit_index;
-        ++unit_index;
-        if (unit_index == 1u || unit_index % 5u == 0u || unit_index == units.size()) {
-            std::cerr << "[auto] unidad " << unit_index << "/" << units.size() << std::endl;
-        }
-        std::ostringstream suffix;
-        suffix << std::setfill('0') << std::setw(4) << index;
-        const std::string suffix_text = suffix.str();
-        const auto path = output_dir / ("generated_unit_" + suffix_text + ".cpp");
-        expected_cpp.insert(path.filename());
-
+    // ------------------------------------------------------------------
+    // Emision por partes: cada unidad sigue siendo una funcion C++ propia
+    // (psp_func_<addr>) con su cuerpo de entrada densa (psp_body_<addr>), pero
+    // muchas unidades comparten un unico .cpp.  El coste fijo de cabecera y de
+    // arranque del compilador se paga una vez por parte en lugar de una vez por
+    // funcion.  El cuerpo de cada unidad se escribe primero en un fichero de
+    // staging para poder empaquetar por tamano sin retener todo el corpus en
+    // memoria (en Termux el corpus ronda las decenas de MB).
+    struct EmittedUnit {
+        std::size_t index{};
+        std::uint32_t address{};
+        std::uint32_t span{};
+        std::size_t body_bytes{};
+        std::size_t part{};
+        std::filesystem::path staged_path;
         std::set<std::uint32_t> referenced_units;
+        std::vector<std::uint32_t> entries;
+        std::string function_name;
+        std::string entry_name;
+    };
+    const auto staging_dir = output_dir / ".aot_staging";
+    std::filesystem::remove_all(staging_dir);
+    std::filesystem::create_directories(staging_dir);
+
+    std::vector<EmittedUnit> emitted_units;
+    emitted_units.reserve(units.size());
+    std::size_t total_body_bytes = 0u;
+    std::size_t registered_entries = 0u;
+    for (std::size_t index = 0u; index < units.size(); ++index) {
+        const auto &unit = units[index];
+        if (index == 0u || (index + 1u) % 50u == 0u || index + 1u == units.size()) {
+            std::cerr << "[auto] unidad " << (index + 1u) << "/" << units.size() << std::endl;
+        }
+
+        EmittedUnit emitted;
+        emitted.index = index;
+        emitted.address = unit.address;
+        emitted.span = unit.span;
+        emitted.function_name = generated_unit_cpp_name(symbol_slug, unit.address);
+        emitted.entry_name = generated_unit_cpp_entry_name(symbol_slug, unit.address);
+        emitted.entries.assign(unit.entries.begin(), unit.entries.end());
+
         const GeneratedFunctionInput generated_unit{
-            "recomp_unit_" + suffix_text,
+            emitted.function_name,
             unit.address,
             unit.instructions,
             unit.entries,
@@ -1873,7 +1924,8 @@ int generate_auto(const std::filesystem::path &elf_path,
             &import_stubs,
             &unit_starts,
             &program.covered_labels,
-            &referenced_units,
+            &emitted.referenced_units,
+            &symbol_slug,
         };
 
         // The register-cache lowering passes (per-basic-block GPR/FPR caches and
@@ -1888,32 +1940,25 @@ int generate_auto(const std::filesystem::path &elf_path,
         const std::string unit_body = lower_constant_vfpu_accesses(
                 lower_aot_memory_accesses(
                     lower_constant_fpr_accesses(
-                        lower_constant_gpr_writes(emit_function_source(generated_unit, memory, generated_unit.name)))));
+                        lower_constant_gpr_writes(emit_function_source(
+                            generated_unit, memory, emitted.function_name,
+                            emitted.entry_name)))));
 
-        std::ostringstream out;
-        out << "#include \"psprecomp/runtime.hpp\"\n#include <bit>\n#include <cmath>\n#include <cstdint>\n#include <limits>\n\nnamespace psprecomp {\n";
-        // Declaraciones de las pocas unidades destino que este fichero encadena.
-        // (Incluir generated_units.hpp entero costaba ~3 s por unidad.)
-        for (const auto target_unit : referenced_units) {
-            if (target_unit == index) continue;
-            out << "void " << generated_unit_cpp_name(target_unit)
-                 << "(Runtime &, AllegrexContext &);\n";
-            out << "void " << generated_unit_cpp_entry_name(target_unit)
-                 << "(Runtime &, AllegrexContext &, std::uint16_t, GuestMemory::AotFastView &);\n";
+        std::ostringstream staged_name;
+        staged_name << "u_" << std::setfill('0') << std::setw(6) << index << ".inc";
+        emitted.staged_path = staging_dir / staged_name.str();
+        {
+            std::ofstream staged(emitted.staged_path, std::ios::binary | std::ios::trunc);
+            if (!staged) throw psprecomp::Error("Cannot create staging file: " +
+                                                emitted.staged_path.string());
+            staged.write(unit_body.data(), static_cast<std::streamsize>(unit_body.size()));
+            if (!staged) throw psprecomp::Error("Cannot write staging file: " +
+                                                emitted.staged_path.string());
         }
-        out << unit_body;
-        out << "void register_generated_unit_" << index << "(Runtime &runtime) {\n";
-        out << "    runtime.register_generated_unit(" << index << "u, "
-            << psprecomp::hex32(generated_unit.address) << "u, " << unit.span
-            << "u, &" << generated_unit.name << ", &"
-            << generated_unit_cpp_entry_name(index) << ");\n";
-        for (const auto label : unit.entries) {
-            out << "    runtime.register_function(" << psprecomp::hex32(label) << "u, &"
-                << generated_unit.name << ", \"" << generated_unit.name << "\");\n";
-            ++registered_entries;
-        }
-        out << "}\n} // namespace psprecomp\n";
-        rewritten_units += write_text_if_changed(path, out.str()) ? 1u : 0u;
+        emitted.body_bytes = unit_body.size();
+        total_body_bytes += emitted.body_bytes;
+        registered_entries += emitted.entries.size();
+        emitted_units.push_back(std::move(emitted));
 #if defined(__ANDROID__)
         // El corpus se emite unidad a unidad; purgar aqui evita que el
         // asignador retenga el texto temporal de cada unidad.
@@ -1921,17 +1966,132 @@ int generate_auto(const std::filesystem::path &elf_path,
 #endif
     }
 
+    // Reparto por tamano: contiguo en orden de direccion para que una parte
+    // cubra una ventana de texto coherente.  --parts N reparte por bytes
+    // acumulados (partes equilibradas sin partir unidades); --part-bytes B fija
+    // el tamano objetivo y deriva el numero de partes.
+    std::size_t part_count = 1u;
+    if (parts_argument != 0u) {
+        part_count = static_cast<std::size_t>(parts_argument);
+    } else if (part_bytes_target == 0u) {
+        part_count = emitted_units.size();
+    } else {
+        part_count = static_cast<std::size_t>(
+            (total_body_bytes + part_bytes_target - 1u) / part_bytes_target);
+    }
+    part_count = std::max<std::size_t>(1u, std::min(part_count, emitted_units.size()));
+    {
+        const std::uint64_t total = std::max<std::uint64_t>(1u, total_body_bytes);
+        std::uint64_t cumulative = 0u;
+        for (auto &emitted : emitted_units) {
+            const std::uint64_t slot = (cumulative * part_count) / total;
+            emitted.part = static_cast<std::size_t>(
+                std::min<std::uint64_t>(slot, part_count - 1u));
+            cumulative += emitted.body_bytes;
+        }
+    }
+
+    struct PartInfo {
+        std::size_t units{};
+        std::size_t bytes{};
+        std::size_t file_bytes{};
+        std::uint32_t first_address{0xFFFFFFFFu};
+        std::uint32_t last_address{};
+    };
+    std::vector<PartInfo> part_info(part_count);
+    for (const auto &emitted : emitted_units) {
+        PartInfo &part = part_info[emitted.part];
+        ++part.units;
+        part.bytes += emitted.body_bytes;
+        part.first_address = std::min(part.first_address, emitted.address);
+        part.last_address = std::max(part.last_address, emitted.address + emitted.span);
+    }
+
+    std::set<std::filesystem::path> expected_cpp;
+    std::size_t rewritten_parts = 0u;
+    for (std::size_t part_index = 0u; part_index < part_count; ++part_index) {
+        std::ostringstream out;
+        out << "// Generado por psp_recomp --auto. Parte " << part_index << " de "
+            << part_count << ": unidades con direccion base propia dentro de un\n"
+            << "// unico .cpp. Cada psp_func_<addr> es la entrada despachable y\n"
+            << "// psp_body_<addr> su cuerpo de despacho denso; el registro de la\n"
+            << "// parte queda en register_generated_part_"
+            << (symbol_slug.empty() ? "" : symbol_slug + "_")
+            << std::setfill('0') << std::setw(4) << part_index << ".\n";
+        out << "#define PSPRECOMP_AOT_GENERATED 1\n"
+            << "#include \"psprecomp/runtime.hpp\"\n"
+            << "#include <bit>\n#include <cmath>\n#include <cstdint>\n#include <limits>\n\n"
+            << "namespace psprecomp {\n";
+
+        // Each part declares every unit it chains to, including units emitted
+        // later in the same file.  The full generated_units.hpp (one
+        // declaration per unit) would add megabytes and seconds per part.
+        std::set<std::uint32_t> declared;
+        for (const auto &emitted : emitted_units) {
+            if (emitted.part != part_index) continue;
+            for (const auto target : emitted.referenced_units) {
+                if (target >= emitted_units.size() || !declared.insert(target).second)
+                    continue;
+                out << "void " << emitted_units[target].function_name
+                    << "(Runtime &, AllegrexContext &);\n";
+                out << "void " << emitted_units[target].entry_name
+                    << "(Runtime &, AllegrexContext &, std::uint16_t, GuestMemory::AotFastView &);\n";
+            }
+        }
+
+        for (const auto &emitted : emitted_units) {
+            if (emitted.part != part_index) continue;
+            std::ifstream staged(emitted.staged_path, std::ios::binary);
+            if (!staged) throw psprecomp::Error("Cannot read staging file: " +
+                                                emitted.staged_path.string());
+            out << staged.rdbuf();
+            if (!staged.good() && !staged.eof())
+                throw psprecomp::Error("Cannot read staging file: " +
+                                       emitted.staged_path.string());
+            out << '\n';
+        }
+
+        out << "void " << generated_part_register_name(symbol_slug, part_index)
+            << "(Runtime &runtime) {\n";
+        for (const auto &emitted : emitted_units) {
+            if (emitted.part != part_index) continue;
+            out << "    runtime.register_generated_unit(" << emitted.index << "u, "
+                << psprecomp::hex32(emitted.address) << "u, " << emitted.span << "u, &"
+                << emitted.function_name << ", &" << emitted.entry_name << ");\n";
+            for (const auto label : emitted.entries) {
+                out << "    runtime.register_function(" << psprecomp::hex32(label)
+                    << "u, &" << emitted.function_name << ", \""
+                    << emitted.function_name << "\");\n";
+            }
+            out << '\n';
+        }
+        out << "}\n} // namespace psprecomp\n";
+
+        const auto path = output_dir / generated_part_file_name(part_index);
+        expected_cpp.insert(path.filename());
+        rewritten_parts += write_text_if_changed(path, out.str()) ? 1u : 0u;
+        part_info[part_index].file_bytes =
+            static_cast<std::size_t>(std::filesystem::file_size(path));
+    }
+
+    // El registro global queda diminuto: solo declara y llama al registro de
+    // cada parte, en orden ascendente de direccion. Los wrappers de imports se
+    // siguen emitiendo aqui (un solo punto, como antes).
     const auto registry_path = output_dir / "generated_registry.cpp";
     expected_cpp.insert(registry_path.filename());
     std::ostringstream registry;
-    registry << "#include \"psprecomp/runtime.hpp\"\n#include <cstdint>\n\nnamespace psprecomp {\n";
-    for (std::size_t index = 0u; index < units.size(); ++index)
-        registry << "void register_generated_unit_" << index << "(Runtime &runtime);\n";
+    registry << "#define PSPRECOMP_AOT_GENERATED 1\n"
+             << "#include \"psprecomp/runtime.hpp\"\n#include <cstdint>\n\n"
+             << "namespace psprecomp {\n";
+    for (std::size_t part_index = 0u; part_index < part_count; ++part_index)
+        registry << "void " << generated_part_register_name(symbol_slug, part_index)
+                 << "(Runtime &runtime);\n";
     registry << "\n";
     write_import_wrappers(registry, imports);
     registry << "void register_generated_functions(Runtime &runtime) {\n";
-    for (std::size_t index = 0u; index < units.size(); ++index)
-        registry << "    register_generated_unit_" << index << "(runtime);\n";
+    for (std::size_t part_index = 0u; part_index < part_count; ++part_index)
+        registry << "    " << generated_part_register_name(symbol_slug, part_index)
+                 << "(runtime);\n";
     for (std::size_t i = 0; i < imports.size(); ++i) {
         registry << "    runtime.register_function(" << psprecomp::hex32(imports[i].stub_address)
                  << "u, &import_" << i << ", \"" << cpp_escape(imports[i].library)
@@ -1940,10 +2100,86 @@ int generate_auto(const std::filesystem::path &elf_path,
     registry << "}\n} // namespace psprecomp\n";
     const bool registry_rewritten = write_text_if_changed(registry_path, registry.str());
 
+    // generated_units.hpp se conserva como documentacion/herramienta, con los
+    // mismos simbolos por direccion; ninguna parte lo incluye.
+    {
+        std::ostringstream units_header;
+        units_header << "#pragma once\n\n#include <cstdint>\n"
+                     << "#include \"psprecomp/guest_memory.hpp\"\n\nnamespace psprecomp {\n"
+                     << "class Runtime;\nstruct AllegrexContext;\n";
+        for (const auto &emitted : emitted_units) {
+            units_header << "void " << emitted.function_name
+                         << "(Runtime &, AllegrexContext &);\n";
+            units_header << "void " << emitted.entry_name
+                         << "(Runtime &, AllegrexContext &, std::uint16_t, GuestMemory::AotFastView &);\n";
+        }
+        units_header << "} // namespace psprecomp\n";
+        (void)write_text_if_changed(output_dir / "generated_units.hpp", units_header.str());
+    }
+
+    // Manifiesto de unidades por direccion para tools/donde.py y para modding.
+    {
+        std::ostringstream csv;
+        csv << "address,span,part,unit_index,file,name\n";
+        for (const auto &emitted : emitted_units) {
+            csv << psprecomp::hex32(emitted.address) << ',' << emitted.span << ','
+                << emitted.part << ',' << emitted.index << ','
+                << generated_part_file_name(emitted.part) << ','
+                << emitted.function_name << '\n';
+        }
+        (void)write_text_if_changed(output_dir / "generated_units.csv", csv.str());
+    }
+
     for (const auto &entry : std::filesystem::directory_iterator(output_dir)) {
         if (!entry.is_regular_file() || entry.path().extension() != ".cpp" ||
             !entry.path().filename().string().starts_with("generated_")) continue;
         if (!expected_cpp.contains(entry.path().filename())) std::filesystem::remove(entry.path());
+    }
+    std::filesystem::remove_all(staging_dir);
+
+    // Validacion: toda semilla cubierta debe abrir unidad. Con la particion
+    // lineal por semillas es una invariante estructural; se mide para que un
+    // cambio futuro de reparto no la rompa en silencio.
+    std::set<std::uint32_t> unit_start_set(unit_starts.begin(), unit_starts.end());
+    std::size_t seeds_covered = 0u;
+    std::size_t seeds_not_unit_start = 0u;
+    for (const auto &[seed, source] : program.seeds) {
+        (void)source;
+        if (!program.covered_labels.contains(seed)) continue;
+        ++seeds_covered;
+        if (!unit_start_set.contains(seed)) ++seeds_not_unit_start;
+    }
+
+    // Modelo del despacho: mide sobre el corpus real cuantas entradas resuelve
+    // el mapa antiguo de una sola unidad por pagina (512 B) frente al indice de
+    // dos niveles (lista de inicios por pagina + predecesor que cruza pagina).
+    std::size_t dispatch_entries = 0u;
+    std::size_t page_map_512_hits = 0u;
+    std::size_t two_level_hits = 0u;
+    {
+        std::unordered_map<std::uint32_t, std::uint32_t> page_owner;
+        for (std::size_t index = 0u; index < units.size(); ++index) {
+            const auto &unit = units[index];
+            const std::uint32_t first_page = unit.address >> 9u;
+            const std::uint32_t last_page = (unit.address + unit.span - 1u) >> 9u;
+            for (std::uint32_t page = first_page;; ++page) {
+                page_owner.emplace(page, static_cast<std::uint32_t>(index));
+                if (page == last_page) break;
+            }
+        }
+        for (std::size_t index = 0u; index < units.size(); ++index) {
+            for (const auto label : units[index].entries) {
+                ++dispatch_entries;
+                const auto owner = page_owner.find(label >> 9u);
+                if (owner != page_owner.end() && owner->second == index)
+                    ++page_map_512_hits;
+                const auto predecessor =
+                    std::upper_bound(unit_starts.begin(), unit_starts.end(), label);
+                if (predecessor != unit_starts.begin() &&
+                    static_cast<std::size_t>(predecessor - unit_starts.begin()) - 1u == index)
+                    ++two_level_hits;
+            }
+        }
     }
 
     std::ostringstream report;
@@ -1951,11 +2187,17 @@ int generate_auto(const std::filesystem::path &elf_path,
            << "  \"mode\": \"automatic_global_cfg\",\n"
            << "  \"emission\": \"single_copy_basic_blocks\",\n"
            << "  \"partitioning\": \"function_seeds\",\n"
+           << "  \"symbol_slug\": \"" << symbol_slug << "\",\n"
            << "  \"discovered_function_seeds\": " << program.seeds.size() << ",\n"
+           << "  \"covered_seeds\": " << seeds_covered << ",\n"
+           << "  \"seeds_not_unit_start\": " << seeds_not_unit_start << ",\n"
            << "  \"unique_emitted_instructions\": " << program.covered_labels.size() << ",\n"
            << "  \"unique_registered_block_entries\": " << registered_entries << ",\n"
            << "  \"translation_units\": " << units.size() << ",\n"
-           << "  \"rewritten_translation_units\": " << rewritten_units << ",\n"
+           << "  \"parts\": " << part_count << ",\n"
+           << "  \"part_target_bytes\": " << part_bytes_target << ",\n"
+           << "  \"parts_requested\": " << parts_argument << ",\n"
+           << "  \"rewritten_parts\": " << rewritten_parts << ",\n"
            << "  \"registry_rewritten\": " << (registry_rewritten ? "true" : "false") << ",\n"
            << "  \"import_wrappers\": " << imports.size() << ",\n"
            << "  \"unit_span_bytes\": 0,\n"
@@ -1967,30 +2209,71 @@ int generate_auto(const std::filesystem::path &elf_path,
            << "  \"coverage_truncated_instructions\": " << coverage_truncated << ",\n"
            << "  \"coverage_inline_delay_slots\": " << coverage_delay_slots << ",\n"
            << "  \"coverage_exact\": "
-           << (coverage_missing == 0u && coverage_duplicate == 0u && coverage_unreachable == 0u
+           << (coverage_missing == 0u && coverage_duplicate == 0u &&
+                       coverage_unreachable == 0u && seeds_not_unit_start == 0u
                    ? "true" : "false") << ",\n"
            << "  \"dropped_entry_labels\": " << dropped_entries << ",\n"
+           << "  \"dispatch_entries\": " << dispatch_entries << ",\n"
+           << "  \"page_map_512_hits\": " << page_map_512_hits << ",\n"
+           << "  \"page_map_512_hit_rate\": "
+           << (dispatch_entries == 0u ? 0.0
+               : static_cast<double>(page_map_512_hits) /
+                     static_cast<double>(dispatch_entries)) << ",\n"
+           << "  \"two_level_hits\": " << two_level_hits << ",\n"
+           << "  \"two_level_hit_rate\": "
+           << (dispatch_entries == 0u ? 0.0
+               : static_cast<double>(two_level_hits) /
+                     static_cast<double>(dispatch_entries)) << ",\n"
            << "  \"max_unit_instructions\": " << max_unit_instructions << ",\n"
-           << "  \"max_unit_span_bytes\": " << max_unit_span << "\n"
-           << "}\n";
+           << "  \"max_unit_span_bytes\": " << max_unit_span << ",\n"
+           << "  \"part_manifest\": [\n";
+    for (std::size_t part_index = 0u; part_index < part_count; ++part_index) {
+        const auto &part = part_info[part_index];
+        report << "    {\"file\": \"" << generated_part_file_name(part_index)
+               << "\", \"register\": \""
+               << generated_part_register_name(symbol_slug, part_index)
+               << "\", \"units\": " << part.units
+               << ", \"bytes\": " << part.bytes
+               << ", \"file_bytes\": " << part.file_bytes
+               << ", \"first\": \"" << psprecomp::hex32(part.first_address)
+               << "\", \"last\": \"" << psprecomp::hex32(part.last_address) << "\"}"
+               << (part_index + 1u < part_count ? "," : "") << "\n";
+    }
+    report << "  ]\n}\n";
     write_text_if_changed(output_dir / "auto_codegen_report.json", report.str());
 
     std::cout << "Automatic global codegen completed\n"
               << "  function seeds:    " << program.seeds.size() << "\n"
+              << "  covered seeds:     " << seeds_covered << "\n"
+              << "  seeds not unit:    " << seeds_not_unit_start << "\n"
               << "  emitted code PCs:  " << program.covered_labels.size() << "\n"
               << "  registered blocks: " << registered_entries << "\n"
               << "  source units:      " << units.size() << "\n"
-              << "  rewritten units:   " << rewritten_units << "\n"
+              << "  source parts:      " << part_count << "\n"
+              << "  max part bytes:    " << [&] {
+                     std::size_t maximum = 0u;
+                     for (const auto &part : part_info) maximum = std::max(maximum, part.bytes);
+                     return maximum;
+                 }() << "\n"
               << "  import wrappers:   " << imports.size() << "\n"
+              << "  page map 512B:     " << page_map_512_hits << "/" << dispatch_entries
+              << " (" << (dispatch_entries == 0u ? 0.0
+                   : 100.0 * static_cast<double>(page_map_512_hits) /
+                         static_cast<double>(dispatch_entries)) << "%)\n"
+              << "  two-level map:     " << two_level_hits << "/" << dispatch_entries
+              << " (" << (dispatch_entries == 0u ? 0.0
+                   : 100.0 * static_cast<double>(two_level_hits) /
+                         static_cast<double>(dispatch_entries)) << "%)\n"
               << "  coverage:          "
-              << (coverage_missing == 0u && coverage_duplicate == 0u && coverage_unreachable == 0u
+              << (coverage_missing == 0u && coverage_duplicate == 0u && coverage_unreachable == 0u &&
+                          seeds_not_unit_start == 0u
                       ? "exact" : "MISMATCH")
               << " (missing=" << coverage_missing
               << " duplicate=" << coverage_duplicate
               << " unreachable=" << coverage_unreachable
               << " truncadas_por_vfpu=" << coverage_truncated << ")\n"
               << "  output:            " << output_dir.string() << "\n";
-    return 0;
+    return seeds_not_unit_start == 0u ? 0 : 1;
 }
 
 } // namespace
@@ -1998,31 +2281,66 @@ int generate_auto(const std::filesystem::path &elf_path,
 int main(int argc, char **argv) {
     try {
         if (argc >= 4 && std::string_view(argv[2]) == "--auto") {
-            if (argc > 7) {
-                std::cerr << "Usage: psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [tope_unidad_bytes=8192] [seeds_csv]\n";
-                return 2;
-            }
-            const std::uint32_t load_base = argc >= 5
-                ? static_cast<std::uint32_t>(std::stoul(argv[4], nullptr, 0))
-                : psprecomp::kDefaultPspUserLoadBase;
+            std::uint32_t load_base = psprecomp::kDefaultPspUserLoadBase;
             // El span ya no define la unidad (una unidad = una semilla): actua
             // como tope maximo por unidad. 8 KB parte solo las funciones
-            // gigantes (en PES 6, 6 de 12.249) y mantiene cada fichero por
-            // debajo de ~2.000 instrucciones, que es lo que hace que -O1 tarde
-            // segundos y no minutos por unidad. 0 lo desactiva.
-            const std::uint32_t unit_span = argc >= 6
-                ? static_cast<std::uint32_t>(std::stoul(argv[5], nullptr, 0))
-                : 0x2000u;
-            if ((unit_span & 3u) != 0u) throw psprecomp::Error("unit_span_bytes must be 4-byte aligned");
-            const std::filesystem::path seeds = argc >= 7 ? argv[6] : std::filesystem::path{};
-            return generate_auto(argv[1], argv[3], load_base, unit_span, seeds);
+            // gigantes y mantiene toda funcion individual por debajo de un
+            // tamano razonable de compilacion. 0 lo desactiva.
+            std::uint32_t unit_span = 0x2000u;
+            std::filesystem::path seeds;
+            int parts = 0;
+            std::size_t part_bytes = 3u * 1024u * 1024u;
+            std::string slug;
+            int positional = 0;
+            for (int i = 4; i < argc; ++i) {
+                const std::string_view argument = argv[i];
+                if (argument == "--parts") {
+                    if (i + 1 >= argc) throw psprecomp::Error("--parts necesita un valor");
+                    parts = std::stoi(argv[++i]);
+                    if (parts <= 0) throw psprecomp::Error("--parts debe ser > 0");
+                } else if (argument == "--part-bytes") {
+                    if (i + 1 >= argc) throw psprecomp::Error("--part-bytes necesita un valor");
+                    part_bytes = static_cast<std::size_t>(std::stoull(argv[++i], nullptr, 0));
+                } else if (argument == "--slug") {
+                    if (i + 1 >= argc) throw psprecomp::Error("--slug necesita un valor");
+                    slug = argv[++i];
+                    if (slug.empty()) throw psprecomp::Error("--slug vacio");
+                    for (const char c : slug) {
+                        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+                            throw psprecomp::Error("--slug solo admite [A-Za-z0-9_]: " + slug);
+                    }
+                } else if (argument == "--help" || argument == "-h") {
+                    std::cout << "  psp_recomp <ELF> --auto <generated_dir> [load_base_hex]"
+                                 " [tope_unidad_bytes=8192] [seeds_csv]"
+                                 " [--parts N | --part-bytes B] [--slug modulo]\n";
+                    return 0;
+                } else if (positional == 0) {
+                    load_base = static_cast<std::uint32_t>(std::stoul(argv[i], nullptr, 0));
+                    ++positional;
+                } else if (positional == 1) {
+                    unit_span = static_cast<std::uint32_t>(std::stoul(argv[i], nullptr, 0));
+                    ++positional;
+                } else if (positional == 2) {
+                    seeds = argv[i];
+                    ++positional;
+                } else {
+                    throw psprecomp::Error("Argumento sobrante en --auto: " +
+                                           std::string(argument));
+                }
+            }
+            if ((unit_span & 3u) != 0u)
+                throw psprecomp::Error("unit_span_bytes must be 4-byte aligned");
+            return generate_auto(argv[1], argv[3], load_base, unit_span, seeds,
+                                 parts, part_bytes, slug);
         }
         if (argc == 4) return generate_manual(argv[1], argv[2], argv[3]);
         std::cerr << "Usage:\n"
                   << "  psp_recomp <ELF> <functions.csv> <generated_manifest.cpp>\n"
                   << "  psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [tope_unidad_bytes=8192] [seeds_csv]\n"
-                  << "    --auto particiona en una unidad por semilla de funcion; el span es\n"
-                  << "    solo el tope maximo de unidad (0 = sin tope).\n";
+                  << "    [--parts N | --part-bytes B] [--slug modulo]\n"
+                  << "    --auto particiona en una unidad por semilla de funcion y agrupa\n"
+                  << "    muchas unidades por .cpp; el span es solo el tope maximo de unidad\n"
+                  << "    (0 = sin tope). Por defecto ~3 MB de fuente por parte.\n";
         return 2;
     } catch (const std::exception &e) {
         std::cerr << "psp_recomp error: " << e.what() << "\n";

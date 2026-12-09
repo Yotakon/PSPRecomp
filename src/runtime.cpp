@@ -1,17 +1,39 @@
 #include "psprecomp/runtime.hpp"
 #include "psprecomp/common.hpp"
+#include "psprecomp/nid_registry.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
 
 namespace psprecomp {
+
+// Host-only services moved out of runtime.hpp so generated AOT parts do not
+// pull <filesystem>/<functional> into every translation unit.
+struct RuntimeHostState {
+    struct TransparentStringHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view value) const noexcept {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
+    using HleLibrary = std::unordered_map<std::uint32_t, Runtime::HleFunction>;
+
+    NidRegistry nids;
+    std::unordered_map<std::string, HleLibrary,
+                       TransparentStringHash, std::equal_to<>> hle;
+    std::unordered_map<std::string, std::uint64_t> hle_histogram;
+    std::vector<const Runtime::HleFunction *> import_bindings;
+    std::filesystem::path game_root;
+};
 
 // See Runtime::invoke_chained_direct(). Diagnostics deliberately make this
 // sticky: once instrumentation has been requested, correctness matters more
@@ -142,11 +164,12 @@ bool runtime_thread_switch_generation_matches(std::uint64_t generation) noexcept
     return generation == g_runtime_thread_switch_generation_fast;
 }
 
-Runtime::Runtime(std::uint32_t ram_size) : memory_(ram_size) {
+Runtime::Runtime(std::uint32_t ram_size)
+    : memory_(ram_size), host_state_(new RuntimeHostState) {
     // Most commercial PSP titles use a few hundred import stubs. Seed a small
     // binding table so first use of a late-numbered import does not reallocate
     // in the middle of guest execution; larger profiles can still grow it.
-    import_bindings_.resize(256u, nullptr);
+    host_state_->import_bindings.resize(256u, nullptr);
     hle_histogram_enabled_ = std::getenv("PSPRECOMP_HLE_HISTOGRAM") != nullptr;
 #if defined(PSPRECOMP_AOT_PRODUCTION_FASTPATHS)
     track_dispatch_counters_ = false;
@@ -169,6 +192,10 @@ Runtime::Runtime(std::uint32_t ram_size) : memory_(ram_size) {
     // First few overlay resolutions are logged.  Kept behind an environment
     // switch so normal runs pay only one byte test per overlay dispatch.
     overlay_trace_dispatch_ = std::getenv("PSPRECOMP_OVERLAY_TRACE_DISPATCH") != nullptr;
+}
+
+Runtime::~Runtime() {
+    delete host_state_;
 }
 
 namespace {
@@ -233,21 +260,14 @@ bool Runtime::invoke_chained_call(AllegrexContext &ctx, GuestMemory::AotFastView
     // for both function and entry lookup.
     RecompiledFunction function = nullptr;
     RecompiledEntryFunction entry_function = nullptr;
-    if (generated_unit_layout_valid_ && !generated_unit_pages_.empty()) {
-        const std::uint32_t canonical_pc = memory_.canonical(ctx.pc);
-        if (canonical_pc >= generated_unit_page_base_) {
-            const std::uint32_t page = (canonical_pc - generated_unit_page_base_) >>
-                kGeneratedUnitPageShift;
-            if (page < generated_unit_pages_.size()) {
-                const std::uint32_t slot = generated_unit_pages_[page];
-                if (slot != 0u) {
-                    const std::size_t unit_index = static_cast<std::size_t>(slot - 1u);
-                    function = generated_units_[unit_index];
-                    if (function != nullptr && shared_aot_mem != nullptr &&
-                        generated_unit_disabled_[unit_index] == 0u)
-                        entry_function = generated_unit_entries_[unit_index];
-                }
-            }
+    if (generated_unit_layout_valid_ && !generated_units_.empty()) {
+        const std::uint32_t stored = lookup_generated_unit_index(ctx.pc);
+        if (stored != 0u) {
+            const std::size_t unit_index = static_cast<std::size_t>(stored - 1u);
+            function = generated_units_[unit_index];
+            if (function != nullptr && shared_aot_mem != nullptr &&
+                generated_unit_disabled_[unit_index] == 0u)
+                entry_function = generated_unit_entries_[unit_index];
         }
     }
     if (function == nullptr) {
@@ -342,28 +362,6 @@ bool Runtime::invoke_chained_unit(AllegrexContext &ctx, std::uint32_t unit_index
     return account_dispatch_work(ctx, true);
 }
 
-void Runtime::reserve_generated_unit_pages(std::uint32_t first_page,
-                                           std::uint32_t last_page) {
-    if (last_page < first_page) return;
-    if (generated_unit_pages_.empty()) {
-        generated_unit_page_base_ = first_page << kGeneratedUnitPageShift;
-        generated_unit_pages_.assign(static_cast<std::size_t>(last_page - first_page) + 1u, 0u);
-        return;
-    }
-    const std::uint32_t base_page = generated_unit_page_base_ >> kGeneratedUnitPageShift;
-    if (first_page < base_page) {
-        // Registro fuera de orden (p. ej. un registro manual por delante del
-        // corpus): desplaza la tabla. Ocurre como mucho una vez por arranque.
-        const std::size_t grow = static_cast<std::size_t>(base_page - first_page);
-        generated_unit_pages_.insert(generated_unit_pages_.begin(), grow, 0u);
-        generated_unit_page_base_ = first_page << kGeneratedUnitPageShift;
-    }
-    const std::uint32_t new_base_page = generated_unit_page_base_ >> kGeneratedUnitPageShift;
-    const std::uint64_t needed = static_cast<std::uint64_t>(last_page) - new_base_page + 1u;
-    if (needed > generated_unit_pages_.size())
-        generated_unit_pages_.resize(static_cast<std::size_t>(needed), 0u);
-}
-
 void Runtime::register_generated_unit(std::uint32_t unit_index,
                                       std::uint32_t unit_address,
                                       std::uint32_t unit_span,
@@ -377,34 +375,116 @@ void Runtime::register_generated_unit(std::uint32_t unit_index,
         generated_unit_entries_.resize(required, nullptr);
         generated_unit_disabled_.resize(required, 0u);
         generated_unit_address_.resize(required, 0u);
+        generated_unit_span_.resize(required, 0u);
     }
     // A poisoned unit stays poisoned: a host/import override registered after
     // the corpus owns that PC and the fast table must not shadow it.
     if (generated_unit_disabled_[unit_index] == 0u) generated_units_[unit_index] = function;
     generated_unit_entries_[unit_index] = entry_function;
     generated_unit_address_[unit_index] = canonical_address;
+    generated_unit_span_[unit_index] = unit_span;
+    // The two-level index is rebuilt lazily on the first dispatch after the
+    // corpus (and any host override) has registered.
+    generated_unit_page_index_built_ = false;
+}
 
-    // Una unidad puede ser más pequeña que una página: varias funciones
-    // comparten página y la tabla solo puede apuntar a una. Se queda la unidad
-    // que empieza más abajo (la más probable para un PC de esa página); el
-    // resto llega por page_unit_fallback() a la tabla exacta.
-    const std::uint32_t first_page = canonical_address >> kGeneratedUnitPageShift;
-    if (canonical_address > 0xFFFFFFFFu - (unit_span - 1u)) return;
-    const std::uint32_t last_page =
-        (canonical_address + (unit_span - 1u)) >> kGeneratedUnitPageShift;
-    reserve_generated_unit_pages(first_page, last_page);
-    const std::uint32_t base_page = generated_unit_page_base_ >> kGeneratedUnitPageShift;
-    for (std::uint32_t page = first_page;; ++page) {
-        std::uint32_t &slot = generated_unit_pages_[page - base_page];
-        if (slot == 0u) {
-            slot = unit_index + 1u;
-        } else {
-            const std::uint32_t holder = slot - 1u;
-            if (page == first_page && generated_unit_address_[holder] > canonical_address)
-                slot = unit_index + 1u;
-        }
-        if (page == last_page) break;
+void Runtime::ensure_generated_unit_page_index() const {
+    if (generated_unit_page_index_built_) return;
+    const std::size_t unit_count = generated_units_.size();
+    if (unit_count == 0u) {
+        generated_unit_page_begin_.clear();
+        generated_unit_page_prev_.clear();
+        generated_unit_page_starts_.clear();
+        generated_unit_page_index_built_ = true;
+        return;
     }
+
+    // Units are addressed in ascending order by codegen, but manual registration
+    // is free to use any order. Sort indices once so the page lists are exact.
+    std::vector<std::uint32_t> order;
+    order.reserve(unit_count);
+    std::uint32_t first_address = 0xFFFFFFFFu;
+    std::uint32_t last_address = 0u;
+    for (std::size_t index = 0u; index < unit_count; ++index) {
+        if (generated_units_[index] == nullptr) continue;
+        const std::uint32_t address = generated_unit_address_[index];
+        order.push_back(static_cast<std::uint32_t>(index));
+        first_address = std::min(first_address, address);
+        last_address = std::max(last_address, address);
+    }
+    if (order.empty()) {
+        generated_unit_page_begin_.clear();
+        generated_unit_page_prev_.clear();
+        generated_unit_page_starts_.clear();
+        generated_unit_page_index_built_ = true;
+        return;
+    }
+    std::sort(order.begin(), order.end(), [&](std::uint32_t left, std::uint32_t right) {
+        const std::uint32_t left_address = generated_unit_address_[left];
+        const std::uint32_t right_address = generated_unit_address_[right];
+        if (left_address != right_address) return left_address < right_address;
+        return left < right;
+    });
+
+    const std::uint32_t first_page = first_address >> kGeneratedUnitPageShift;
+    const std::uint32_t last_page = last_address >> kGeneratedUnitPageShift;
+    const std::size_t pages = static_cast<std::size_t>(last_page - first_page) + 1u;
+    generated_unit_page_base_ = first_page << kGeneratedUnitPageShift;
+    generated_unit_page_begin_.assign(pages + 1u, 0u);
+    generated_unit_page_prev_.assign(pages, 0u);
+    generated_unit_page_starts_.clear();
+    generated_unit_page_starts_.reserve(order.size());
+
+    std::size_t cursor = 0u;
+    std::uint32_t previous = 0u;
+    for (std::size_t page = 0u; page < pages; ++page) {
+        const std::uint32_t page_start =
+            generated_unit_page_base_ +
+            static_cast<std::uint32_t>(page << kGeneratedUnitPageShift);
+        const std::uint32_t page_end = page_start + (1u << kGeneratedUnitPageShift);
+        while (cursor < order.size() &&
+               generated_unit_address_[order[cursor]] < page_start) {
+            previous = order[cursor] + 1u;
+            ++cursor;
+        }
+        generated_unit_page_prev_[page] = previous;
+        while (cursor < order.size() &&
+               generated_unit_address_[order[cursor]] < page_end) {
+            generated_unit_page_starts_.push_back(order[cursor]);
+            ++cursor;
+        }
+        generated_unit_page_begin_[page + 1u] =
+            static_cast<std::uint32_t>(generated_unit_page_starts_.size());
+    }
+    generated_unit_page_index_built_ = true;
+}
+
+std::uint32_t Runtime::lookup_generated_unit_index(std::uint32_t address) const noexcept {
+    if (!generated_unit_layout_valid_ || generated_units_.empty()) return 0u;
+    ensure_generated_unit_page_index();
+    if (generated_unit_page_begin_.empty()) return 0u;
+    const std::uint32_t c = memory_.canonical(address);
+    // Overlay windows can numerically fall inside the dense EBOOT page table;
+    // never let a stale/adjacent unit shadow the overlay dispatcher.
+    if (!active_overlays_.empty() && active_overlay_id(c) >= 0) return 0u;
+    if (c < generated_unit_page_base_) return 0u;
+    const std::uint32_t page = (c - generated_unit_page_base_) >> kGeneratedUnitPageShift;
+    if (page + 1u >= generated_unit_page_begin_.size()) return 0u;
+
+    // Units starting inside this page are sorted by address. The last one at or
+    // below the PC is the owner; otherwise the page's spanning predecessor is.
+    std::uint32_t stored = 0u;
+    for (std::uint32_t slot = generated_unit_page_begin_[page];
+         slot < generated_unit_page_begin_[page + 1u]; ++slot) {
+        const std::uint32_t unit = generated_unit_page_starts_[slot];
+        if (generated_unit_address_[unit] > c) break;
+        stored = unit + 1u;
+    }
+    if (stored == 0u) stored = generated_unit_page_prev_[page];
+    if (stored == 0u) return 0u;
+    const std::uint32_t unit = stored - 1u;
+    if (unit >= generated_units_.size() || generated_units_[unit] == nullptr) return 0u;
+    return unit + 1u;
 }
 
 bool Runtime::invoke_isolated_aot(std::uint32_t address, AllegrexContext &ctx) {
@@ -417,7 +497,8 @@ bool Runtime::invoke_isolated_aot(std::uint32_t address, AllegrexContext &ctx) {
 }
 
 std::vector<std::pair<std::string, std::uint64_t>> Runtime::hle_histogram() const {
-    std::vector<std::pair<std::string, std::uint64_t>> entries(hle_histogram_.begin(), hle_histogram_.end());
+    std::vector<std::pair<std::string, std::uint64_t>> entries(
+        host_state_->hle_histogram.begin(), host_state_->hle_histogram.end());
     std::sort(entries.begin(), entries.end(), [](const auto &left, const auto &right) {
         if (left.second != right.second) return left.second > right.second;
         return left.first < right.first;
@@ -434,7 +515,7 @@ void Runtime::report_hle_histogram(std::size_t limit) const {
     for (std::size_t index = 0; index < std::min(limit, entries.size()); ++index) {
         const auto &entry = entries[index];
         std::cerr << "[hle-histogram] " << entry.first << " count=" << entry.second
-                  << " name=" << nids_.resolve(entry.first.substr(0, entry.first.find(':')),
+                  << " name=" << host_state_->nids.resolve(entry.first.substr(0, entry.first.find(':')),
                                                static_cast<std::uint32_t>(
                                                    std::strtoul(entry.first.substr(entry.first.find(':') + 1u).c_str(),
                                                                 nullptr, 16)))
@@ -442,8 +523,8 @@ void Runtime::report_hle_histogram(std::size_t limit) const {
                   << "\n";
     }
 }
-NidRegistry &Runtime::nids() noexcept { return nids_; }
-const NidRegistry &Runtime::nids() const noexcept { return nids_; }
+NidRegistry &Runtime::nids() noexcept { return host_state_->nids; }
+const NidRegistry &Runtime::nids() const noexcept { return host_state_->nids; }
 
 void Runtime::register_function(std::uint32_t address, RecompiledFunction function, std::string name) {
     if (!function) throw Error("Attempted to register a null recompiled function");
@@ -498,18 +579,25 @@ void Runtime::register_function(std::uint32_t address, RecompiledFunction functi
     // and a later import registration has to clear the earlier unit pointer or
     // chaining would keep running the raw code instead of the wrapper.
     const auto &registered = functions_[address].name;
-    const bool chainable = registered.starts_with("recomp_unit_");
+    // `psp_func_` es el nombre actual por direccion; `recomp_unit_` mantiene
+    // encadenable el corpus VCS ya generado con la nomenclatura anterior.
+    const bool chainable = registered.starts_with("psp_func_") ||
+        registered.starts_with("recomp_unit_");
     direct_chainable_[index] = chainable ? function : nullptr;
 
-    if (!chainable && !generated_unit_pages_.empty() && c >= generated_unit_page_base_) {
-        const std::uint32_t page = (c - generated_unit_page_base_) >> kGeneratedUnitPageShift;
-        if (page < generated_unit_pages_.size()) {
-            const std::uint32_t slot = generated_unit_pages_[page];
-            if (slot != 0u) {
-                const std::size_t unit_index = static_cast<std::size_t>(slot - 1u);
-                generated_unit_disabled_[unit_index] = 1u;
-                generated_units_[unit_index] = nullptr;
-            }
+    // Poison the generated unit whose trimmed span contains this PC.  With one
+    // unit per function seed the import stub usually opens its own unit, but a
+    // host replacement can also target an address inside a unit; chaining must
+    // never bypass the exact (overlay/native) entry.
+    if (!chainable) {
+        for (std::size_t unit = 0u; unit < generated_units_.size(); ++unit) {
+            if (generated_units_[unit] == nullptr) continue;
+            const std::uint32_t begin = generated_unit_address_[unit];
+            if (c < begin) continue;
+            if (c - begin >= generated_unit_span_[unit]) continue;
+            generated_unit_disabled_[unit] = 1u;
+            generated_units_[unit] = nullptr;
+            generated_unit_page_index_built_ = false;
         }
     }
 }
@@ -552,17 +640,9 @@ Runtime::RecompiledFunction Runtime::lookup_function(std::uint32_t address) cons
 }
 
 Runtime::RecompiledFunction Runtime::lookup_generated_unit(std::uint32_t address) const noexcept {
-    if (!generated_unit_layout_valid_ || generated_unit_pages_.empty()) return nullptr;
-    const std::uint32_t c = memory_.canonical(address);
-    // Overlay windows can numerically fall inside the dense EBOOT page table;
-    // never let a stale/adjacent unit shadow the overlay dispatcher.
-    if (!active_overlays_.empty() && active_overlay_id(c) >= 0) return nullptr;
-    if (c < generated_unit_page_base_) return nullptr;
-    const std::uint32_t page = (c - generated_unit_page_base_) >> kGeneratedUnitPageShift;
-    if (page >= generated_unit_pages_.size()) return nullptr;
-    const std::uint32_t slot = generated_unit_pages_[page];
-    if (slot == 0u) return nullptr;
-    return generated_units_[static_cast<std::size_t>(slot - 1u)];
+    const std::uint32_t stored = lookup_generated_unit_index(address);
+    if (stored == 0u) return nullptr;
+    return generated_units_[static_cast<std::size_t>(stored - 1u)];
 }
 
 void Runtime::page_unit_fallback(std::uint32_t pc, RecompiledFunction page_function) {
@@ -612,7 +692,7 @@ std::string Runtime::hle_key(std::string_view library, std::uint32_t nid) {
 }
 
 void Runtime::register_hle(std::string library, std::uint32_t nid, HleFunction function) {
-    hle_[std::move(library)][nid] = std::move(function);
+    host_state_->hle[std::move(library)][nid] = std::move(function);
 }
 
 bool Runtime::has_function(std::uint32_t address) const { return lookup_function(address) != nullptr; }
@@ -784,8 +864,8 @@ std::uint64_t Runtime::overlay_dispatch_count(OverlayId id) const noexcept {
     return found != overlay_dispatch_counts_.end() ? found->second : 0u;
 }
 
-void Runtime::set_game_root(std::filesystem::path root) { game_root_ = std::filesystem::weakly_canonical(std::move(root)); }
-const std::filesystem::path &Runtime::game_root() const noexcept { return game_root_; }
+void Runtime::set_game_root(std::filesystem::path root) { host_state_->game_root = std::filesystem::weakly_canonical(std::move(root)); }
+const std::filesystem::path &Runtime::game_root() const noexcept { return host_state_->game_root; }
 
 std::filesystem::path Runtime::translate_path(const std::string &psp_path) const {
     std::string relative = psp_path;
@@ -798,7 +878,7 @@ std::filesystem::path Runtime::translate_path(const std::string &psp_path) const
         if (part == "..") throw Error("Rejected PSP path traversal: " + psp_path);
         if (part != ".") clean /= part;
     }
-    return game_root_ / clean;
+    return host_state_->game_root / clean;
 }
 
 void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
@@ -807,6 +887,9 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
     // Un yield pedido fuera de la ventana de despacho (p. ej. tras el ultimo
     // dispatch del run anterior) no debe abortar el primer dispatch de este.
     yield_requested_ = false;
+    // Construye el indice de paginas fuera del bucle caliente y de la ruta
+    // noexcept del despacho (una sola vez por corpus, o tras un override).
+    ensure_generated_unit_page_index();
     cpu_.pc = entry;
     load_counted_pcs();
     const bool profile_dispatch = std::getenv("PSPRECOMP_PROFILE_DISPATCH") != nullptr;
@@ -1456,22 +1539,24 @@ void Runtime::invoke_native_fast_path(std::uint32_t address, AllegrexContext &ct
 
 void Runtime::invoke_import_cached(std::uint32_t slot, std::string_view library,
                                    std::uint32_t nid, AllegrexContext &ctx) {
-    if (hle_histogram_enabled_) ++hle_histogram_[hle_key(library, nid)];
+    if (hle_histogram_enabled_) ++host_state_->hle_histogram[hle_key(library, nid)];
 
-    const HleFunction *bound = slot < import_bindings_.size() ? import_bindings_[slot] : nullptr;
+    const HleFunction *bound = slot < host_state_->import_bindings.size()
+        ? host_state_->import_bindings[slot] : nullptr;
     if (bound == nullptr) {
-        const auto library_it = hle_.find(library);
-        const auto function_it = library_it != hle_.end()
-            ? library_it->second.find(nid) : HleLibrary::const_iterator{};
-        if (library_it == hle_.end() || function_it == library_it->second.end()) {
+        const auto library_it = host_state_->hle.find(library);
+        const auto function_it = library_it != host_state_->hle.end()
+            ? library_it->second.find(nid) : RuntimeHostState::HleLibrary::const_iterator{};
+        if (library_it == host_state_->hle.end() || function_it == library_it->second.end()) {
             const std::string library_name(library);
-            const auto name = nids_.resolve(library_name, nid).value_or(hex32(nid));
+            const auto name = host_state_->nids.resolve(library_name, nid).value_or(hex32(nid));
             stop("Missing HLE import " + library_name + "::" + name);
             return;
         }
-        if (slot >= import_bindings_.size()) import_bindings_.resize(static_cast<std::size_t>(slot) + 1u, nullptr);
+        if (slot >= host_state_->import_bindings.size())
+            host_state_->import_bindings.resize(static_cast<std::size_t>(slot) + 1u, nullptr);
         bound = &function_it->second;
-        import_bindings_[slot] = bound;
+        host_state_->import_bindings[slot] = bound;
     }
 
     if (g_pre_import_hook != nullptr) g_pre_import_hook(*this, ctx, library, nid);
@@ -1484,13 +1569,13 @@ void Runtime::invoke_import(std::string_view library, std::uint32_t nid, Allegre
     // a kernel-wait livelock: real translated work barely calls into the HLE,
     // while a thread spinning on an operation the host never completes shows up
     // as a huge count on one or two wait imports.
-    if (hle_histogram_enabled_) ++hle_histogram_[hle_key(library, nid)];
-    const auto library_it = hle_.find(library);
-    const auto function_it = library_it != hle_.end()
-        ? library_it->second.find(nid) : HleLibrary::const_iterator{};
-    if (library_it == hle_.end() || function_it == library_it->second.end()) {
+    if (hle_histogram_enabled_) ++host_state_->hle_histogram[hle_key(library, nid)];
+    const auto library_it = host_state_->hle.find(library);
+    const auto function_it = library_it != host_state_->hle.end()
+        ? library_it->second.find(nid) : RuntimeHostState::HleLibrary::const_iterator{};
+    if (library_it == host_state_->hle.end() || function_it == library_it->second.end()) {
         const std::string library_name(library);
-        const auto name = nids_.resolve(library_name, nid).value_or(hex32(nid));
+        const auto name = host_state_->nids.resolve(library_name, nid).value_or(hex32(nid));
         stop("Missing HLE import " + library_name + "::" + name);
         return;
     }

@@ -2,18 +2,28 @@
 
 #include "psprecomp/allegrex_context.hpp"
 #include "psprecomp/guest_memory.hpp"
-#include "psprecomp/nid_registry.hpp"
 
 #include <cstdint>
-#include <filesystem>
-#include <functional>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
+// The generated AOT corpus only needs the guest dispatch surface.  Host-only
+// services (filesystem paths, HLE std::function values, NID registry) live in
+// an opaque RuntimeHostState owned by runtime.cpp, so a generated part does not
+// drag <filesystem> or <functional> into every translation unit.  Host code
+// keeps the full API because it does not define PSPRECOMP_AOT_GENERATED.
+#ifndef PSPRECOMP_AOT_GENERATED
+#include <filesystem>
+#include <functional>
+#endif
+
 namespace psprecomp {
+
+class NidRegistry;
+struct RuntimeHostState;
 
 // generated direct-unit chaining stays on a zero-observer fast path.
 // Diagnostics flip this once for the process and transparently fall back to the
@@ -70,10 +80,13 @@ public:
     using RecompiledFunction = void (*)(Runtime &, AllegrexContext &);
     using RecompiledEntryFunction = void (*)(Runtime &, AllegrexContext &, std::uint16_t,
                                              GuestMemory::AotFastView &);
-    using HleFunction = std::function<void(Runtime &, AllegrexContext &)>;
     using NativeFastPath = void (*)(Runtime &, AllegrexContext &);
+#ifndef PSPRECOMP_AOT_GENERATED
+    using HleFunction = std::function<void(Runtime &, AllegrexContext &)>;
+#endif
 
     explicit Runtime(std::uint32_t ram_size = 32u * 1024u * 1024u);
+    ~Runtime();
 
     GuestMemory &memory() noexcept { return memory_; }
     // Contexto del hilo en ejecucion (el host lo guarda/restaura al cambiar).
@@ -86,7 +99,9 @@ public:
     const NidRegistry &nids() const noexcept;
 
     void register_function(std::uint32_t address, RecompiledFunction function, std::string name);
+#ifndef PSPRECOMP_AOT_GENERATED
     void register_hle(std::string library, std::uint32_t nid, HleFunction function);
+#endif
     [[nodiscard]] bool has_function(std::uint32_t address) const;
     [[nodiscard]] std::size_t function_count() const noexcept;
 
@@ -151,9 +166,11 @@ public:
     // table.  Diagnostics for "the dispatcher really used overlay N".
     [[nodiscard]] std::uint64_t overlay_dispatch_count(OverlayId id) const noexcept;
 
+#ifndef PSPRECOMP_AOT_GENERATED
     void set_game_root(std::filesystem::path root);
     [[nodiscard]] const std::filesystem::path &game_root() const noexcept;
     [[nodiscard]] std::filesystem::path translate_path(const std::string &psp_path) const;
+#endif
 
     void run(std::uint32_t entry, std::uint64_t max_dispatches = 10'000'000u);
     void stop(std::string reason);
@@ -351,30 +368,26 @@ private:
     // Id of the active overlay whose window contains a canonical PC, or -1.
     [[nodiscard]] OverlayId active_overlay_id(std::uint32_t canonical_pc) const noexcept;
 
-    struct TransparentStringHash {
-        using is_transparent = void;
-        std::size_t operator()(std::string_view value) const noexcept {
-            return std::hash<std::string_view>{}(value);
-        }
-    };
-    using HleLibrary = std::unordered_map<std::uint32_t, HleFunction>;
-
     static std::string hle_key(std::string_view library, std::uint32_t nid);
     [[nodiscard]] RecompiledFunction lookup_function(std::uint32_t address) const noexcept;
-    // Dense page lookup for the production outer dispatcher.  Unlike
-    // lookup_function(), this touches a 64 KiB page table rather than the
-    // multi-megabyte per-PC table.  The mapped function is a *candidate*: with
-    // one unit per function seed several units can share a page, so a unit that
-    // does not recognize the exact PC returns without touching ctx.pc and the
-    // dispatcher retries the exact per-PC table (page_unit_fallback).
+    // Two-level dense lookup for the production outer dispatcher.  A 512 B page
+    // indexes a tiny list of the units that *start* inside it, plus the last
+    // unit that started before the page.  That predecessor is exactly the unit
+    // owning any PC covered by the function-seed partition, so the fast path
+    // resolves the common case without the exact per-PC table.  page_unit_fallback
+    // remains for PCs that land in a gap or inside a delay-slot/entry mismatch.
+    [[nodiscard]] std::uint32_t lookup_generated_unit_index(std::uint32_t address) const noexcept;
     [[nodiscard]] RecompiledFunction lookup_generated_unit(std::uint32_t address) const noexcept;
+    // Builds the page index lazily after the last register_generated_unit() (and
+    // again if register_function() poisons a unit later).  Registration order is
+    // free: codegen registers parts in ascending order, overlays register
+    // (overlay_id, pc) tables separately, and manual callers may register any
+    // order.
+    void ensure_generated_unit_page_index() const;
     // Exact-PC retry for a page-resolved unit that did not recognize the PC.
     // Restores the previous hard error (unsupported internal entry) when the
     // exact table cannot do better, so diagnostics do not regress.
     void page_unit_fallback(std::uint32_t pc, RecompiledFunction page_function);
-    // Page bookkeeping for register_generated_unit(): grows/shrinks the
-    // page -> unit table so [first_page, last_page] is addressable.
-    void reserve_generated_unit_pages(std::uint32_t first_page, std::uint32_t last_page);
     [[nodiscard]] const FunctionEntry *lookup_entry(std::uint32_t address) const noexcept;
     // Returns false only when the starvation/preemption hook changed the PSP
     // execution context at this safe boundary.
@@ -385,7 +398,6 @@ private:
     [[nodiscard]] bool run_starvation_boundary(AllegrexContext &ctx);
 
     GuestMemory memory_;
-    NidRegistry nids_;
     AllegrexContext cpu_;
     std::unordered_map<std::uint32_t, FunctionEntry> functions_;
     // Overlay state.  `active_overlays_` is sorted by begin address and stays
@@ -416,16 +428,21 @@ private:
     // Consulted only while registering. An overlapping host/import entry poisons
     // the whole unit for the fast path; calls then unwind to exact PC dispatch.
     std::vector<std::uint8_t> generated_unit_disabled_;
-    // First guest address of each unit, used to decide which unit owns a page
-    // when a function seed partition puts several units inside the same page.
+    // First guest address and trimmed span of each unit.  The span is used only
+    // when a host/import override poisons the unit that owns a PC.
     std::vector<std::uint32_t> generated_unit_address_;
-    // page = (pc - generated_unit_page_base_) >> 9 -> stored unit id + 1, 0 = no
-    // unit here. 512 B de granularidad dejan la tabla en 4 bytes por medio
-    // kilobyte de texto guest (unos 14 KiB para la ventana del EBOOT de PES 6)
-    // y resuelven una pagina completa en una sola carga.
+    std::vector<std::uint32_t> generated_unit_span_;
+    // Two-level page index, built lazily from generated_unit_address_ sorted by
+    // address.  page -> [begin[page], begin[page+1]) is a range in
+    // generated_unit_page_starts_ holding the unit ids that start in that page;
+    // page_prev[page] is the last unit that started before the page (the
+    // spanning candidate). 8 B per 512 B of guest text.
     static constexpr std::uint32_t kGeneratedUnitPageShift = 9u;
-    std::vector<std::uint32_t> generated_unit_pages_;
-    std::uint32_t generated_unit_page_base_{};
+    mutable std::vector<std::uint32_t> generated_unit_page_begin_;
+    mutable std::vector<std::uint32_t> generated_unit_page_prev_;
+    mutable std::vector<std::uint32_t> generated_unit_page_starts_;
+    mutable std::uint32_t generated_unit_page_base_{};
+    mutable bool generated_unit_page_index_built_{};
     bool generated_unit_layout_valid_{true};
     // Diagnostics: dispatches whose page-mapped unit did not recognize the PC.
     std::uint64_t generated_unit_page_fallbacks_{};
@@ -439,11 +456,12 @@ private:
     std::uint64_t dispatches_since_import_{};
     std::uint64_t chained_dispatches_{};
     std::uint64_t dispatch_work_count_{};
-    std::unordered_map<std::string, HleLibrary,
-                       TransparentStringHash, std::equal_to<>> hle_;
     std::unordered_map<std::uint32_t, NativeFastPath> native_fast_paths_;
-    std::vector<const HleFunction *> import_bindings_;
-    std::filesystem::path game_root_;
+    // Host-only services (NidRegistry, HLE std::function map, import bindings,
+    // game root).  Keeping them behind this pointer lets generated AOT parts
+    // include runtime.hpp without <filesystem>/<functional> and without changing
+    // the Runtime layout between host and generated translation units.
+    RuntimeHostState *host_state_{};
     bool stopped_{};
     bool yield_requested_{};
     std::string stop_reason_;
@@ -452,7 +470,6 @@ private:
     // the user explicitly asks for them. They previously dirtied the Runtime
     // cache line on every native chained call during normal gameplay.
     bool track_dispatch_counters_{};
-    std::unordered_map<std::string, std::uint64_t> hle_histogram_;
 };
 
 // Identifies the PSP execution context that entered a host import wrapper.
