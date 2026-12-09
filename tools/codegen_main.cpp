@@ -861,7 +861,9 @@ std::string generated_unit_cpp_entry_name(std::uint32_t unit) {
 
 std::string direct_unit_chain_expression(
     std::uint32_t unit, std::uint32_t target,
-    const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids) {
+    const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids,
+    std::set<std::uint32_t> *referenced_units) {
+    if (referenced_units != nullptr) referenced_units->insert(unit);
     if (direct_entry_ids != nullptr) {
         const auto found = direct_entry_ids->find(target);
         if (found != direct_entry_ids->end() && found->second != 0u) {
@@ -874,13 +876,40 @@ std::string direct_unit_chain_expression(
         std::to_string(unit) + "u>(ctx, &aot_mem)";
 }
 
+struct GeneratedFunctionInput {
+    std::string name;
+    std::uint32_t address{};
+    std::set<std::uint32_t> instructions;
+    std::set<std::uint32_t> entry_labels;
+    const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids{};
+    const std::set<std::uint32_t> *import_stubs{};
+    // Direcciones de inicio de unidad ordenadas (el indice es el id de unidad de
+    // generated_units.hpp) y conjunto de PCs cubiertos por el analisis. Ambos
+    // resuelven a que unidad pertenece un destino fijo. Sin particion por
+    // semillas (llamadas manuales) quedan nulos y todo va por PC exacto.
+    const std::vector<std::uint32_t> *unit_starts{};
+    const std::set<std::uint32_t> *covered_labels{};
+    // Unidades destino de los encadenados directos que emite esta unidad. El
+    // fichero generado declara solo esas entradas: incluir generated_units.hpp
+    // (una declaracion por unidad, ~1,9 MB) costaba ~3 s de compilacion por TU.
+    std::set<std::uint32_t> *referenced_units{};
+};
+
+constexpr std::uint32_t kNoGeneratedUnit = 0xFFFFFFFFu;
+
+// Unidad que contiene `pc` con la particion por semillas, o kNoGeneratedUnit.
+std::uint32_t unit_index_for_pc(const GeneratedFunctionInput &function, std::uint32_t pc) {
+    if (function.unit_starts == nullptr || function.covered_labels == nullptr) return kNoGeneratedUnit;
+    if (!function.covered_labels->contains(pc)) return kNoGeneratedUnit;
+    const auto &starts = *function.unit_starts;
+    const auto it = std::upper_bound(starts.begin(), starts.end(), pc);
+    if (it == starts.begin()) return kNoGeneratedUnit;
+    return static_cast<std::uint32_t>((it - starts.begin()) - 1);
+}
+
 void emit_target(std::ostringstream &body, std::uint32_t target,
                  const std::set<std::uint32_t> &labels, const char *indent,
-                 std::uint32_t executable_base = 0u,
-                 std::uint32_t unit_span_bytes = 0u,
-                 const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids = nullptr,
-                 const std::set<std::uint32_t> *import_stubs = nullptr,
-                 const std::set<std::uint32_t> *unit_buckets = nullptr) {
+                 const GeneratedFunctionInput &function) {
     if (labels.contains(target)) {
         body << indent << "goto L_" << psprecomp::hex32(target).substr(2) << ";\n";
         return;
@@ -890,40 +919,29 @@ void emit_target(std::ostringstream &body, std::uint32_t target,
     // Trying the generated-unit chain first is guaranteed to fail because import
     // registration deliberately poisons/replaces that exact PC, and these stubs
     // are frequently hot in real titles. Emit the minimal correct handoff directly.
-    if (import_stubs != nullptr && import_stubs->contains(target)) {
+    if (function.import_stubs != nullptr && function.import_stubs->contains(target)) {
         body << indent << "ctx.pc = " << psprecomp::hex32(target) << "u; return;\n";
         return;
     }
 
-    // A fixed-span AOT partition can split one guest CFG across neighbouring
-    // C++ translation units. knows the destination bucket for every
-    // fixed direct edge, so the common case bypasses Runtime's large per-PC
-    // chain table and indexes the tiny unit table instead. A bucket containing
-    // an import/HLE/host replacement is marked overridden at registration time
-    // and invoke_chained_unit() falls back to the exact per-PC lookup there.
-    if (unit_span_bytes != 0u && target >= executable_base &&
-        (unit_buckets == nullptr || unit_buckets->contains((target - executable_base) / unit_span_bytes))) {
-        const std::uint32_t unit = (target - executable_base) / unit_span_bytes;
-        body << indent << "(void)" << direct_unit_chain_expression(unit, target, direct_entry_ids)
+    // Cross-unit fixed edge: con una unidad por funcion el destino resuelve a su
+    // unidad por la lista de semillas (no por span fijo) y el id de entrada ya
+    // se conoce en tiempo de compilacion, asi que el camino comun evita la tabla
+    // grande por PC del Runtime. Si el PC no es una entrada conocida (o el
+    // destino no esta cubierto) se deja el PC exacto y decide el Runtime.
+    const std::uint32_t unit = unit_index_for_pc(function, target);
+    const bool direct_entry = function.direct_entry_ids != nullptr &&
+        function.direct_entry_ids->contains(target);
+    if (unit != kNoGeneratedUnit && direct_entry) {
+        body << indent << "(void)"
+             << direct_unit_chain_expression(unit, target, function.direct_entry_ids,
+                                             function.referenced_units)
              << "; return;\n";
     } else {
         body << indent << "ctx.pc = " << psprecomp::hex32(target)
              << "u; (void)rt.invoke_chained_call(ctx, &aot_mem); return;\n";
     }
 }
-
-
-struct GeneratedFunctionInput {
-    std::string name;
-    std::uint32_t address{};
-    std::set<std::uint32_t> instructions;
-    std::set<std::uint32_t> entry_labels;
-    std::uint32_t executable_base{};
-    std::uint32_t unit_span_bytes{};
-    const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids{};
-    const std::set<std::uint32_t> *import_stubs{};
-    const std::set<std::uint32_t> *unit_buckets{};  // unidades realmente emitidas
-};
 
 std::string emit_function_source(const GeneratedFunctionInput &function,
                                  const psprecomp::GuestMemory &memory,
@@ -978,15 +996,13 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                  << psprecomp::hex32(label).substr(2) << ";\n";
         }
         body << "    default:\n"
-             << "        if (local_transfers == 0u) rt.unsupported(ctx.pc, 0u, \"invalid internal function entry\");\n"
-             // Local transfers advance local_pc without touching AllegrexContext.
-             // Leaving the unit through this default arm hands control back to the
-             // outer dispatcher, for which ctx.pc is the only statement of where to
-             // resume -- so it must be materialized here.  Without this store the
-             // dispatcher re-enters at the unit's original entry PC and executes
-             // the wrong code.  local_transfers == 0u needs no store because no
-             // local jump has happened yet and ctx.pc is still current.
-             << "        else ctx.pc = local_pc;\n"
+             // Con particion por semillas varias unidades comparten pagina de
+             // 512 B, asi que el mapa de paginas del Runtime puede entrar aqui con
+             // un PC que no es entrada de esta unidad. No es un error: se sale sin
+             // tocar ctx.pc y el dispatcher resuelve el PC exacto (y solo si
+             // tampoco existe ahi se detiene). Un fallo real de entrada interna
+             // (local_transfers != 0) sigue materializando local_pc.
+             << "        if (local_transfers != 0u) ctx.pc = local_pc;\n"
              << "        return;\n"
              << "    }\n"
              << "    }\n";
@@ -1003,15 +1019,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                  << psprecomp::hex32(label).substr(2) << ";\n";
         }
         body << "    default:\n"
-             << "        if (local_transfers == 0u) rt.unsupported(ctx.pc, 0u, \"invalid internal function entry\");\n"
-             // Local transfers advance local_pc without touching AllegrexContext.
-             // Leaving the unit through this default arm hands control back to the
-             // outer dispatcher, for which ctx.pc is the only statement of where to
-             // resume -- so it must be materialized here.  Without this store the
-             // dispatcher re-enters at the unit's original entry PC and executes
-             // the wrong code.  local_transfers == 0u needs no store because no
-             // local jump has happened yet and ctx.pc is still current.
-             << "        else ctx.pc = local_pc;\n"
+             << "        if (local_transfers != 0u) ctx.pc = local_pc;\n"
              << "        return;\n"
              << "    }\n";
     }
@@ -1047,16 +1055,16 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                     if (likely_branch) {
                         body << "    if (" << condition << ") {\n"
                              << emit_regular(slot, pc + 4u);
-                        emit_target(body, target, function.entry_labels, "        ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_buckets);
+                        emit_target(body, target, function.entry_labels, "        ", function);
                         body << "    }\n";
-                        emit_target(body, fallthrough, function.entry_labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_buckets);
+                        emit_target(body, fallthrough, function.entry_labels, "    ", function);
                     } else {
                         body << "    { const bool branch_taken = " << condition << ";\n"
                              << emit_regular(slot, pc + 4u)
                              << "      if (branch_taken) {\n";
-                        emit_target(body, target, function.entry_labels, "          ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_buckets);
+                        emit_target(body, target, function.entry_labels, "          ", function);
                         body << "      }\n";
-                        emit_target(body, fallthrough, function.entry_labels, "      ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_buckets);
+                        emit_target(body, fallthrough, function.entry_labels, "      ", function);
                         body << "    }\n";
                     }
                 } else if (decoded.kind == psprecomp::OpcodeKind::J ||
@@ -1067,7 +1075,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                     }
                     body << emit_regular(slot, pc + 4u);
                     if (decoded.kind == psprecomp::OpcodeKind::J) {
-                        emit_target(body, target, function.entry_labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs, function.unit_buckets);
+                        emit_target(body, target, function.entry_labels, "    ", function);
                     } else if (function.entry_labels.contains(target)) {
                         // Fixed same-unit JAL: the destination is already a C++
                         // label. Going through ctx.pc + LOCAL_DISPATCH needlessly
@@ -1088,28 +1096,26 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                         }
                         // Otherwise run the callee inline and resume locally only
                         // if it came back to our return address.
-                        const std::uint32_t target_unit = function.unit_span_bytes != 0u &&
-                                target >= function.executable_base
-                            ? (target - function.executable_base) / function.unit_span_bytes : 0u;
-                        // Solo encadenar si esa unidad existe: los destinos en
-                        // ventanas de overlay caen en cubetas que no se emiten.
-                        const bool direct_unit = function.unit_span_bytes != 0u &&
-                            target >= function.executable_base &&
-                            (function.unit_buckets == nullptr ||
-                             function.unit_buckets->contains(target_unit));
+                        const std::uint32_t target_unit = unit_index_for_pc(function, target);
+                        // Solo encadenar si el destino es una entrada conocida:
+                        // los destinos en ventanas de overlay o fuera de
+                        // covered_labels van por PC exacto y decide el Runtime.
+                        const bool direct_unit = target_unit != kNoGeneratedUnit &&
+                            function.direct_entry_ids != nullptr &&
+                            function.direct_entry_ids->contains(target);
                         if (!direct_unit)
                             body << "    ctx.pc = " << psprecomp::hex32(target) << "u;\n";
                         if (function.entry_labels.contains(return_pc)) {
                             body << "    if (";
                             if (direct_unit)
-                                body << direct_unit_chain_expression(target_unit, target, function.direct_entry_ids);
+                                body << direct_unit_chain_expression(target_unit, target, function.direct_entry_ids, function.referenced_units);
                             else
                                 body << "rt.invoke_chained_call(ctx, &aot_mem)";
                             body << " && ctx.pc == " << psprecomp::hex32(return_pc)
                                  << "u) goto L_" << psprecomp::hex32(return_pc).substr(2) << ";\n";
                         } else {
                             if (direct_unit)
-                                body << "    (void)" << direct_unit_chain_expression(target_unit, target, function.direct_entry_ids) << ";\n";
+                                body << "    (void)" << direct_unit_chain_expression(target_unit, target, function.direct_entry_ids, function.referenced_units) << ";\n";
                             else
                                 body << "    (void)rt.invoke_chained_call(ctx, &aot_mem);\n";
                         }
@@ -1563,10 +1569,51 @@ std::vector<std::uint32_t> read_seed_csv(const std::filesystem::path &path) {
     return seeds;
 }
 
+// Particion por semillas: `span_argument` se acepta por compatibilidad con los
+// scripts existentes (`--auto ... <base> <span>`) pero ya no define la unidad;
+// cada unidad es una funcion guest y su span sale de sus propias instrucciones.
+// Una unidad de la particion por semillas.
+struct AotUnit {
+    std::uint32_t address{};
+    std::uint32_t span{};
+    std::set<std::uint32_t> instructions;
+    std::set<std::uint32_t> entries;
+};
+
+// Reproduce el recorrido de emit_function_source sobre una unidad: desde cada
+// entrada avanza de 4 en 4 mientras la instruccion pertenezca a la unidad y no
+// sea otra entrada; un salto/rama emite su slot de retardo y corta el bloque, y
+// una instruccion aun no bajada (VFPU/Syscall/Unsupported) tambien lo corta si
+// `stop_on_unlowered`. Lo usa el chequeo de cobertura del emisor.
+void walk_unit_instructions(const AotUnit &unit, const psprecomp::GuestMemory &memory,
+                            bool stop_on_unlowered, std::set<std::uint32_t> &out,
+                            std::size_t *inline_delay_slots = nullptr) {
+    out.clear();
+    for (const auto entry : unit.entries) {
+        std::uint32_t pc = entry;
+        while (unit.instructions.contains(pc)) {
+            if (pc != entry && unit.entries.contains(pc)) break;
+            if (!out.insert(pc).second) break;
+            const auto decoded = psprecomp::decode_allegrex(memory.load32(pc));
+            if (decoded.has_delay_slot()) {
+                if (inline_delay_slots != nullptr && !unit.instructions.contains(pc + 4u))
+                    ++*inline_delay_slots;
+                break;
+            }
+            if (stop_on_unlowered &&
+                (decoded.kind == psprecomp::OpcodeKind::Syscall ||
+                 decoded.kind == psprecomp::OpcodeKind::Vfpu ||
+                 decoded.kind == psprecomp::OpcodeKind::Unsupported))
+                break;
+            pc += 4u;
+        }
+    }
+}
+
 int generate_auto(const std::filesystem::path &elf_path,
                   const std::filesystem::path &output_dir,
                   std::uint32_t load_base,
-                  std::uint32_t unit_span_bytes,
+                  std::uint32_t span_argument,
                   const std::filesystem::path &seeds_path = {}) {
     const auto elf = psprecomp::Elf32Image::from_file(elf_path);
     psprecomp::GuestMemory memory;
@@ -1583,43 +1630,194 @@ int generate_auto(const std::filesystem::path &elf_path,
     if (program.executable_ranges.empty()) throw psprecomp::Error("ELF has no executable ranges");
 
     std::filesystem::create_directories(output_dir);
-    const std::uint32_t executable_base = program.executable_ranges.front().start;
 
-    // Emit every discovered guest instruction once. Function seeds remain analysis
-    // metadata and dispatcher entries, but overlapping CFGs no longer duplicate C++.
+    // ------------------------------------------------------------------
+    // Particion lineal por semillas: una unidad AOT = una funcion guest.
+    //
+    // analyze_program_linear recorre el programa entero desde program.seeds y
+    // cubre exactamente covered_labels desde ellas, asi que [seed_i,
+    // seed_{i+1}) es una frontera valida: cada semilla abre funcion y ninguna
+    // instruccion cubierta cae en dos unidades. El primer tramo de un rango
+    // ejecutable con codigo antes de su primera semilla (destinos de salto por
+    // debajo de todas las semillas del rango) abre tambien unidad, y el span de
+    // cada unidad se recorta a su ultimo byte de codigo cubierto: no se reclama
+    // ni un byte de datos para el mapa de paginas del runtime.
+    //
+    // Objetivo: unidades de segundos con -O1 (el bucket fijo de 8 KB/128 KB daba
+    // decenas de miles de lineas por unidad) y granularidad para modear o
+    // recompilar una funcion sin tocar el resto del corpus.
+    std::vector<std::uint32_t> unit_starts;
+    for (const auto &range : program.executable_ranges) {
+        const auto first_covered = program.covered_labels.lower_bound(range.start);
+        if (first_covered == program.covered_labels.end() || *first_covered >= range.end) continue;
+        unit_starts.push_back(*first_covered);
+        for (auto it = program.seeds.lower_bound(*first_covered);
+             it != program.seeds.end() && it->first < range.end; ++it) {
+            if (it->first <= unit_starts.back()) continue;
+            if (!program.covered_labels.contains(it->first)) continue;
+            unit_starts.push_back(it->first);
+        }
+    }
+    if (unit_starts.empty()) throw psprecomp::Error("AOT analysis covered no instruction");
+    std::sort(unit_starts.begin(), unit_starts.end());
+
+    // Reparte covered_labels en [start_i, start_{i+1}). Dos punteros porque
+    // covered_labels es un std::set ordenado y unit_starts tambien.
+    std::vector<AotUnit> units(unit_starts.size());
+    for (std::size_t index = 0u; index < unit_starts.size(); ++index)
+        units[index].address = unit_starts[index];
+    std::size_t unit_cursor = 0u;
+    for (const auto pc : program.covered_labels) {
+        while (unit_cursor + 1u < unit_starts.size() && unit_starts[unit_cursor + 1u] <= pc)
+            ++unit_cursor;
+        if (pc < unit_starts[unit_cursor]) continue;
+        units[unit_cursor].instructions.insert(pc);
+    }
+
+    // Una semilla puede caer en una direccion ya cubierta por otra unidad o no
+    // estar cubierta: esa unidad no aporta codigo y se descarta. Descartarla no
+    // mueve ningun span porque cada span se calcula con su ultimo PC cubierto.
+    std::vector<AotUnit> kept_units;
+    kept_units.reserve(units.size());
+    for (auto &unit : units) {
+        if (unit.instructions.empty()) continue;
+        const std::uint32_t last = *unit.instructions.rbegin();
+        unit.span = (last + 4u) - unit.address;
+        kept_units.push_back(std::move(unit));
+    }
+    units = std::move(kept_units);
+    unit_starts.clear();
+    unit_starts.reserve(units.size());
+    for (const auto &unit : units) unit_starts.push_back(unit.address);
+
+    // Entradas: semillas y entradas de bloque del analisis. Con particion por
+    // semillas basta con las que caen dentro de cada unidad; la garantia de que
+    // cubren todas sus instrucciones la comprueba el chequeo de cobertura.
     std::set<std::uint32_t> global_entries = program.covered_entry_labels;
     for (const auto &[seed, source] : program.seeds) {
         (void)source;
         if (program.covered_labels.contains(seed)) global_entries.insert(seed);
     }
-    for (const auto pc : program.covered_labels) {
-        const std::uint32_t bucket_start = executable_base + ((pc - executable_base) / unit_span_bytes) * unit_span_bytes;
-        if (pc == bucket_start || !program.covered_labels.contains(pc - 4u)) global_entries.insert(pc);
-    }
-
-    struct Unit {
-        std::uint32_t bucket{};
-        std::set<std::uint32_t> instructions;
-        std::set<std::uint32_t> entries;
-    };
-    std::map<std::uint32_t, Unit> units_by_bucket;
-    for (const auto pc : program.covered_labels) {
-        const std::uint32_t bucket = (pc - executable_base) / unit_span_bytes;
-        auto &unit = units_by_bucket[bucket];
-        unit.bucket = bucket;
-        unit.instructions.insert(pc);
-    }
+    std::size_t dropped_entries = 0u;
     for (const auto entry : global_entries) {
-        const std::uint32_t bucket = (entry - executable_base) / unit_span_bytes;
-        auto it = units_by_bucket.find(bucket);
-        if (it != units_by_bucket.end() && it->second.instructions.contains(entry)) it->second.entries.insert(entry);
+        auto it = std::upper_bound(unit_starts.begin(), unit_starts.end(), entry);
+        if (it == unit_starts.begin()) { ++dropped_entries; continue; }
+        const auto index = static_cast<std::size_t>(it - unit_starts.begin()) - 1u;
+        if (units[index].instructions.contains(entry)) units[index].entries.insert(entry);
+        else ++dropped_entries;
     }
 
-    std::vector<Unit> units;
-    units.reserve(units_by_bucket.size());
-    for (auto &[bucket, unit] : units_by_bucket) {
-        (void)bucket;
-        if (!unit.entries.empty()) units.push_back(std::move(unit));
+    // Tope opcional de unidad (--span, compatibilidad con los scripts): una
+    // funcion mayor que el tope se parte en trozos de como maximo `span_argument`
+    // bytes, cortando en una entrada de bloque existente o, si no la hay cerca,
+    // en la primera instruccion fuera del tope (que pasa a ser entrada del trozo
+    // siguiente). Sin tope (span 0) cada unidad es exactamente [seed_i,
+    // seed_{i+1}). El troceado no cambia el codigo emitido, solo el reparto.
+    std::size_t split_seed_units = 0u;
+    if (span_argument != 0u) {
+        std::vector<AotUnit> capped_units;
+        capped_units.reserve(units.size());
+        for (auto &unit : units) {
+            std::vector<std::uint32_t> pcs(unit.instructions.begin(), unit.instructions.end());
+            if (pcs.back() + 4u - pcs.front() <= span_argument) {
+                capped_units.push_back(std::move(unit));
+                continue;
+            }
+            ++split_seed_units;
+            std::size_t first = 0u;
+            while (first < pcs.size()) {
+                const std::uint32_t chunk_start = pcs[first];
+                std::size_t cut = first + 1u;
+                while (cut < pcs.size() && pcs[cut] - chunk_start < span_argument) ++cut;
+                if (cut < pcs.size()) {
+                    std::size_t at_entry = cut;
+                    while (at_entry < pcs.size() && !unit.entries.contains(pcs[at_entry])) ++at_entry;
+                    // Tolerancia de medio tope para cortar en una entrada real y
+                    // no inventar una: acota el trozo a 1,5x el tope.
+                    if (at_entry < pcs.size() &&
+                        pcs[at_entry] - chunk_start <=
+                            static_cast<std::uint64_t>(span_argument) * 3u / 2u)
+                        cut = at_entry;
+                }
+                AotUnit chunk;
+                chunk.address = chunk_start;
+                for (std::size_t index = first; index < cut; ++index) {
+                    chunk.instructions.insert(pcs[index]);
+                    if (unit.entries.contains(pcs[index])) chunk.entries.insert(pcs[index]);
+                }
+                // El trozo anterior cede el control con ctx.pc = chunk_start.
+                chunk.entries.insert(chunk_start);
+                chunk.span = pcs[cut - 1u] + 4u - chunk_start;
+                capped_units.push_back(std::move(chunk));
+                first = cut;
+            }
+        }
+        units = std::move(capped_units);
+        unit_starts.clear();
+        unit_starts.reserve(units.size());
+        for (const auto &unit : units) unit_starts.push_back(unit.address);
+    }
+
+    // Cobertura: union == covered_labels, sin duplicados ni unidades vacias, y
+    // cada instruccion alcanzable desde las entradas de su unidad con la misma
+    // condicion de parada que emit_function_source (los slots de retardo se
+    // emiten en linea y no estan en covered_labels).
+    //
+    // `coverage_truncated` separa las instrucciones que el emisor pierde porque
+    // una instruccion aun no bajada (VFPU/Syscall/Unsupported) corta el bloque:
+    // es una limitacion previa del emisor, identica con el bucket fijo de 8 KB,
+    // no un fallo de la particion. `coverage_unreachable` es el error real de
+    // agrupamiento y debe ser 0.
+    std::size_t coverage_duplicate = 0u;
+    std::size_t coverage_unreachable = 0u;
+    std::size_t coverage_truncated = 0u;
+    std::size_t coverage_missing = 0u;
+    std::size_t coverage_delay_slots = 0u;
+    std::uint64_t max_unit_instructions = 0u;
+    std::uint32_t max_unit_span = 0u;
+    {
+        std::set<std::uint32_t> seen;
+        std::set<std::uint32_t> walked;
+        std::set<std::uint32_t> relaxed;
+        for (const auto &unit : units) {
+            max_unit_instructions = std::max<std::uint64_t>(max_unit_instructions,
+                                                           unit.instructions.size());
+            max_unit_span = std::max(max_unit_span, unit.span);
+            for (const auto pc : unit.instructions)
+                if (!seen.insert(pc).second) ++coverage_duplicate;
+            walk_unit_instructions(unit, memory, true, walked, &coverage_delay_slots);
+            walk_unit_instructions(unit, memory, false, relaxed);
+            for (const auto pc : unit.instructions) {
+                if (walked.contains(pc)) continue;
+                if (relaxed.contains(pc)) ++coverage_truncated;
+                else ++coverage_unreachable;
+            }
+        }
+        for (const auto pc : program.covered_labels)
+            if (!seen.contains(pc)) ++coverage_missing;
+    }
+    if (coverage_unreachable != 0u) {
+        // Diagnóstico: primeras instrucciones cubiertas que el emisor no
+        // alcanzaría desde las entradas de su unidad por agrupamiento (no por
+        // una instruccion sin bajar).
+        std::ostringstream dump;
+        std::size_t printed = 0u;
+        for (const auto &unit : units) {
+            std::set<std::uint32_t> walked;
+            std::set<std::uint32_t> relaxed;
+            walk_unit_instructions(unit, memory, true, walked);
+            walk_unit_instructions(unit, memory, false, relaxed);
+            for (const auto pc : unit.instructions) {
+                if (walked.contains(pc) || relaxed.contains(pc) || printed >= 64u) continue;
+                dump << "unreachable pc=" << psprecomp::hex32(pc)
+                     << " unit_start=" << psprecomp::hex32(unit.address)
+                     << " entries=" << unit.entries.size()
+                     << " unit_instructions=" << unit.instructions.size() << "\n";
+                ++printed;
+            }
+            if (printed >= 64u) break;
+        }
+        write_text_if_changed(output_dir / "coverage_unreachable.txt", dump.str());
     }
 
     // assign the same compact entry ids used by each unit's dense
@@ -1634,50 +1832,50 @@ int generate_auto(const std::filesystem::path &elf_path,
     // External declarations let fixed cross-unit edges become native direct
     // calls. Under MSVC /GL + /LTCG the linker can optimize across these TUs
     // instead of forcing every known edge through a function-pointer branch.
+    // El encabezado se sigue emitiendo (documentacion/herramientas), pero cada
+    // unidad declara localmente solo sus destinos: incluirlo entero cuesta ~3 s
+    // por TU con una unidad por funcion.
     const auto units_header_path = output_dir / "generated_units.hpp";
     std::ostringstream units_header;
     units_header << "#pragma once\n\n#include <cstdint>\n#include \"psprecomp/guest_memory.hpp\"\n\nnamespace psprecomp {\nclass Runtime;\nstruct AllegrexContext;\n";
-    for (const auto &unit : units) {
-        units_header << "void " << generated_unit_cpp_name(unit.bucket)
+    for (std::size_t index = 0u; index < units.size(); ++index) {
+        units_header << "void " << generated_unit_cpp_name(index)
                      << "(Runtime &, AllegrexContext &);\n";
-        units_header << "void " << generated_unit_cpp_entry_name(unit.bucket)
+        units_header << "void " << generated_unit_cpp_entry_name(index)
                      << "(Runtime &, AllegrexContext &, std::uint16_t, GuestMemory::AotFastView &);\n";
     }
     units_header << "} // namespace psprecomp\n";
     (void)write_text_if_changed(units_header_path, units_header.str());
-
-    std::set<std::uint32_t> unit_buckets;
-    for (const auto &u : units) unit_buckets.insert(u.bucket);
 
     std::set<std::filesystem::path> expected_cpp;
     std::size_t rewritten_units = 0u;
     std::size_t registered_entries = 0u;
     std::size_t unit_index = 0u;
     for (const auto &unit : units) {
+        const std::size_t index = unit_index;
         ++unit_index;
         if (unit_index == 1u || unit_index % 5u == 0u || unit_index == units.size()) {
             std::cerr << "[auto] unidad " << unit_index << "/" << units.size() << std::endl;
         }
         std::ostringstream suffix;
-        suffix << std::setfill('0') << std::setw(4) << unit.bucket;
+        suffix << std::setfill('0') << std::setw(4) << index;
         const std::string suffix_text = suffix.str();
         const auto path = output_dir / ("generated_unit_" + suffix_text + ".cpp");
         expected_cpp.insert(path.filename());
 
+        std::set<std::uint32_t> referenced_units;
         const GeneratedFunctionInput generated_unit{
             "recomp_unit_" + suffix_text,
-            executable_base + unit.bucket * unit_span_bytes,
+            unit.address,
             unit.instructions,
             unit.entries,
-            executable_base,
-            unit_span_bytes,
             &direct_entry_ids,
             &import_stubs,
-            &unit_buckets,
+            &unit_starts,
+            &program.covered_labels,
+            &referenced_units,
         };
 
-        std::ostringstream out;
-        out << "#include \"psprecomp/runtime.hpp\"\n#include \"generated_units.hpp\"\n#include <bit>\n#include <cmath>\n#include <cstdint>\n#include <limits>\n\nnamespace psprecomp {\n";
         // The register-cache lowering passes (per-basic-block GPR/FPR caches and
         // the cross-unit hot-register cache) are deliberately absent.  They kept
         // large numbers of guest registers live in C++ locals and in a second
@@ -1687,15 +1885,28 @@ int generate_auto(const std::filesystem::path &elf_path,
         // each grew past 2 GB, exhausting system memory during a normal build.
         // This pipeline matches the last configuration observed booting on
         // hardware.
-        out << lower_constant_vfpu_accesses(
+        const std::string unit_body = lower_constant_vfpu_accesses(
                 lower_aot_memory_accesses(
                     lower_constant_fpr_accesses(
                         lower_constant_gpr_writes(emit_function_source(generated_unit, memory, generated_unit.name)))));
-        out << "void register_generated_unit_" << unit.bucket << "(Runtime &runtime) {\n";
-        out << "    runtime.register_generated_unit(" << unit.bucket << "u, "
-            << psprecomp::hex32(generated_unit.address) << "u, " << unit_span_bytes
+
+        std::ostringstream out;
+        out << "#include \"psprecomp/runtime.hpp\"\n#include <bit>\n#include <cmath>\n#include <cstdint>\n#include <limits>\n\nnamespace psprecomp {\n";
+        // Declaraciones de las pocas unidades destino que este fichero encadena.
+        // (Incluir generated_units.hpp entero costaba ~3 s por unidad.)
+        for (const auto target_unit : referenced_units) {
+            if (target_unit == index) continue;
+            out << "void " << generated_unit_cpp_name(target_unit)
+                 << "(Runtime &, AllegrexContext &);\n";
+            out << "void " << generated_unit_cpp_entry_name(target_unit)
+                 << "(Runtime &, AllegrexContext &, std::uint16_t, GuestMemory::AotFastView &);\n";
+        }
+        out << unit_body;
+        out << "void register_generated_unit_" << index << "(Runtime &runtime) {\n";
+        out << "    runtime.register_generated_unit(" << index << "u, "
+            << psprecomp::hex32(generated_unit.address) << "u, " << unit.span
             << "u, &" << generated_unit.name << ", &"
-            << generated_unit_cpp_entry_name(unit.bucket) << ");\n";
+            << generated_unit_cpp_entry_name(index) << ");\n";
         for (const auto label : unit.entries) {
             out << "    runtime.register_function(" << psprecomp::hex32(label) << "u, &"
                 << generated_unit.name << ", \"" << generated_unit.name << "\");\n";
@@ -1714,11 +1925,13 @@ int generate_auto(const std::filesystem::path &elf_path,
     expected_cpp.insert(registry_path.filename());
     std::ostringstream registry;
     registry << "#include \"psprecomp/runtime.hpp\"\n#include <cstdint>\n\nnamespace psprecomp {\n";
-    for (const auto &unit : units) registry << "void register_generated_unit_" << unit.bucket << "(Runtime &runtime);\n";
+    for (std::size_t index = 0u; index < units.size(); ++index)
+        registry << "void register_generated_unit_" << index << "(Runtime &runtime);\n";
     registry << "\n";
     write_import_wrappers(registry, imports);
     registry << "void register_generated_functions(Runtime &runtime) {\n";
-    for (const auto &unit : units) registry << "    register_generated_unit_" << unit.bucket << "(runtime);\n";
+    for (std::size_t index = 0u; index < units.size(); ++index)
+        registry << "    register_generated_unit_" << index << "(runtime);\n";
     for (std::size_t i = 0; i < imports.size(); ++i) {
         registry << "    runtime.register_function(" << psprecomp::hex32(imports[i].stub_address)
                  << "u, &import_" << i << ", \"" << cpp_escape(imports[i].library)
@@ -1737,7 +1950,7 @@ int generate_auto(const std::filesystem::path &elf_path,
     report << "{\n"
            << "  \"mode\": \"automatic_global_cfg\",\n"
            << "  \"emission\": \"single_copy_basic_blocks\",\n"
-           << "  \"partitioning\": \"fixed_executable_address_span\",\n"
+           << "  \"partitioning\": \"function_seeds\",\n"
            << "  \"discovered_function_seeds\": " << program.seeds.size() << ",\n"
            << "  \"unique_emitted_instructions\": " << program.covered_labels.size() << ",\n"
            << "  \"unique_registered_block_entries\": " << registered_entries << ",\n"
@@ -1745,7 +1958,20 @@ int generate_auto(const std::filesystem::path &elf_path,
            << "  \"rewritten_translation_units\": " << rewritten_units << ",\n"
            << "  \"registry_rewritten\": " << (registry_rewritten ? "true" : "false") << ",\n"
            << "  \"import_wrappers\": " << imports.size() << ",\n"
-           << "  \"unit_span_bytes\": " << unit_span_bytes << "\n"
+           << "  \"unit_span_bytes\": 0,\n"
+           << "  \"span_argument_bytes\": " << span_argument << ",\n"
+           << "  \"split_seed_units\": " << split_seed_units << ",\n"
+           << "  \"coverage_missing_instructions\": " << coverage_missing << ",\n"
+           << "  \"coverage_duplicate_instructions\": " << coverage_duplicate << ",\n"
+           << "  \"coverage_unreachable_instructions\": " << coverage_unreachable << ",\n"
+           << "  \"coverage_truncated_instructions\": " << coverage_truncated << ",\n"
+           << "  \"coverage_inline_delay_slots\": " << coverage_delay_slots << ",\n"
+           << "  \"coverage_exact\": "
+           << (coverage_missing == 0u && coverage_duplicate == 0u && coverage_unreachable == 0u
+                   ? "true" : "false") << ",\n"
+           << "  \"dropped_entry_labels\": " << dropped_entries << ",\n"
+           << "  \"max_unit_instructions\": " << max_unit_instructions << ",\n"
+           << "  \"max_unit_span_bytes\": " << max_unit_span << "\n"
            << "}\n";
     write_text_if_changed(output_dir / "auto_codegen_report.json", report.str());
 
@@ -1756,6 +1982,13 @@ int generate_auto(const std::filesystem::path &elf_path,
               << "  source units:      " << units.size() << "\n"
               << "  rewritten units:   " << rewritten_units << "\n"
               << "  import wrappers:   " << imports.size() << "\n"
+              << "  coverage:          "
+              << (coverage_missing == 0u && coverage_duplicate == 0u && coverage_unreachable == 0u
+                      ? "exact" : "MISMATCH")
+              << " (missing=" << coverage_missing
+              << " duplicate=" << coverage_duplicate
+              << " unreachable=" << coverage_unreachable
+              << " truncadas_por_vfpu=" << coverage_truncated << ")\n"
               << "  output:            " << output_dir.string() << "\n";
     return 0;
 }
@@ -1766,23 +1999,30 @@ int main(int argc, char **argv) {
     try {
         if (argc >= 4 && std::string_view(argv[2]) == "--auto") {
             if (argc > 7) {
-                std::cerr << "Usage: psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [unit_span_bytes] [seeds_csv]\n";
+                std::cerr << "Usage: psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [tope_unidad_bytes=8192] [seeds_csv]\n";
                 return 2;
             }
             const std::uint32_t load_base = argc >= 5
                 ? static_cast<std::uint32_t>(std::stoul(argv[4], nullptr, 0))
                 : psprecomp::kDefaultPspUserLoadBase;
+            // El span ya no define la unidad (una unidad = una semilla): actua
+            // como tope maximo por unidad. 8 KB parte solo las funciones
+            // gigantes (en PES 6, 6 de 12.249) y mantiene cada fichero por
+            // debajo de ~2.000 instrucciones, que es lo que hace que -O1 tarde
+            // segundos y no minutos por unidad. 0 lo desactiva.
             const std::uint32_t unit_span = argc >= 6
                 ? static_cast<std::uint32_t>(std::stoul(argv[5], nullptr, 0))
-                : 0x20000u;
-            if (unit_span == 0u || (unit_span & 3u) != 0u) throw psprecomp::Error("unit_span_bytes must be non-zero and 4-byte aligned");
+                : 0x2000u;
+            if ((unit_span & 3u) != 0u) throw psprecomp::Error("unit_span_bytes must be 4-byte aligned");
             const std::filesystem::path seeds = argc >= 7 ? argv[6] : std::filesystem::path{};
             return generate_auto(argv[1], argv[3], load_base, unit_span, seeds);
         }
         if (argc == 4) return generate_manual(argv[1], argv[2], argv[3]);
         std::cerr << "Usage:\n"
                   << "  psp_recomp <ELF> <functions.csv> <generated_manifest.cpp>\n"
-                  << "  psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [unit_span_bytes]\n";
+                  << "  psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [tope_unidad_bytes=8192] [seeds_csv]\n"
+                  << "    --auto particiona en una unidad por semilla de funcion; el span es\n"
+                  << "    solo el tope maximo de unidad (0 = sin tope).\n";
         return 2;
     } catch (const std::exception &e) {
         std::cerr << "psp_recomp error: " << e.what() << "\n";

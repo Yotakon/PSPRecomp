@@ -223,27 +223,30 @@ bool Runtime::invoke_chained_call(AllegrexContext &ctx, GuestMemory::AotFastView
     if (chain_depth_ >= chain_depth_limit_) return false;
 
     // Indirect jalr/vcall targets usually land in ordinary generated code too.
-    // Prefer the tiny dense unit table. Units overlapped by a host/import
-    // replacement are poisoned and fall back to exact PC lookup. Ownership is
-    // still guarded on every native chain frame because a nested descendant
-    // can cross the scheduler boundary even when this immediate unit is clean.
+    // Prefer the page table. Units overlapped by a host/import replacement are
+    // poisoned and fall back to exact PC lookup. Ownership is still guarded on
+    // every native chain frame because a nested descendant can cross the
+    // scheduler boundary even when this immediate unit is clean.
     // dynamic JR/JALR chains used to canonicalize the same target
     // twice: once in lookup_generated_unit() and again to locate the compact
-    // direct-entry function. Do the dense generated-unit probe once and reuse
-    // its unit index for both function and entry lookup.
+    // direct-entry function. Do the page probe once and reuse its unit index
+    // for both function and entry lookup.
     RecompiledFunction function = nullptr;
     RecompiledEntryFunction entry_function = nullptr;
-    if (generated_unit_layout_valid_ && generated_unit_span_ != 0u) {
+    if (generated_unit_layout_valid_ && !generated_unit_pages_.empty()) {
         const std::uint32_t canonical_pc = memory_.canonical(ctx.pc);
-        if (canonical_pc >= generated_unit_base_) {
-            const std::uint32_t unit_delta = canonical_pc - generated_unit_base_;
-            const std::uint32_t unit_index = generated_unit_span_ == 16384u
-                ? (unit_delta >> 14u) : (unit_delta / generated_unit_span_);
-            if (unit_index < kGeneratedUnitFastCapacity) {
-                function = generated_units_[unit_index];
-                if (function != nullptr && shared_aot_mem != nullptr &&
-                    generated_unit_disabled_[unit_index] == 0u)
-                    entry_function = generated_unit_entries_[unit_index];
+        if (canonical_pc >= generated_unit_page_base_) {
+            const std::uint32_t page = (canonical_pc - generated_unit_page_base_) >>
+                kGeneratedUnitPageShift;
+            if (page < generated_unit_pages_.size()) {
+                const std::uint32_t slot = generated_unit_pages_[page];
+                if (slot != 0u) {
+                    const std::size_t unit_index = static_cast<std::size_t>(slot - 1u);
+                    function = generated_units_[unit_index];
+                    if (function != nullptr && shared_aot_mem != nullptr &&
+                        generated_unit_disabled_[unit_index] == 0u)
+                        entry_function = generated_unit_entries_[unit_index];
+                }
             }
         }
     }
@@ -303,7 +306,7 @@ bool Runtime::invoke_chained_unit(AllegrexContext &ctx, std::uint32_t unit_index
     count_pc(ctx.pc);
 #endif
     if (chain_depth_ >= chain_depth_limit_) return false;
-    if (unit_index >= kGeneratedUnitFastCapacity || !generated_unit_layout_valid_) return false;
+    if (!generated_unit_layout_valid_ || unit_index >= generated_units_.size()) return false;
     RecompiledFunction function = generated_units_[unit_index];
     if (function == nullptr) return false;
 
@@ -339,33 +342,69 @@ bool Runtime::invoke_chained_unit(AllegrexContext &ctx, std::uint32_t unit_index
     return account_dispatch_work(ctx, true);
 }
 
+void Runtime::reserve_generated_unit_pages(std::uint32_t first_page,
+                                           std::uint32_t last_page) {
+    if (last_page < first_page) return;
+    if (generated_unit_pages_.empty()) {
+        generated_unit_page_base_ = first_page << kGeneratedUnitPageShift;
+        generated_unit_pages_.assign(static_cast<std::size_t>(last_page - first_page) + 1u, 0u);
+        return;
+    }
+    const std::uint32_t base_page = generated_unit_page_base_ >> kGeneratedUnitPageShift;
+    if (first_page < base_page) {
+        // Registro fuera de orden (p. ej. un registro manual por delante del
+        // corpus): desplaza la tabla. Ocurre como mucho una vez por arranque.
+        const std::size_t grow = static_cast<std::size_t>(base_page - first_page);
+        generated_unit_pages_.insert(generated_unit_pages_.begin(), grow, 0u);
+        generated_unit_page_base_ = first_page << kGeneratedUnitPageShift;
+    }
+    const std::uint32_t new_base_page = generated_unit_page_base_ >> kGeneratedUnitPageShift;
+    const std::uint64_t needed = static_cast<std::uint64_t>(last_page) - new_base_page + 1u;
+    if (needed > generated_unit_pages_.size())
+        generated_unit_pages_.resize(static_cast<std::size_t>(needed), 0u);
+}
+
 void Runtime::register_generated_unit(std::uint32_t unit_index,
                                       std::uint32_t unit_address,
                                       std::uint32_t unit_span,
                                       RecompiledFunction function,
                                       RecompiledEntryFunction entry_function) {
-    if (function == nullptr || unit_span == 0u || !generated_unit_layout_valid_) return;
-    if (unit_index >= kGeneratedUnitFastCapacity) return;
+    if (function == nullptr || unit_span == 0u) return;
     const std::uint32_t canonical_address = memory_.canonical(unit_address);
-    const std::uint64_t offset = static_cast<std::uint64_t>(unit_index) * unit_span;
-    if (canonical_address < offset) return;
-    const std::uint32_t base = canonical_address - static_cast<std::uint32_t>(offset);
-    if (generated_unit_span_ == 0u) {
-        generated_unit_base_ = base;
-        generated_unit_span_ = unit_span;
-    } else if (generated_unit_base_ != base || generated_unit_span_ != unit_span) {
-        // Mixed automatic-codegen layouts are unsupported. Permanently disable
-        // the optional dense path for this Runtime; exact PC dispatch remains.
-        generated_units_.fill(nullptr);
-        generated_unit_disabled_.fill(0u);
-        generated_unit_base_ = 0u;
-        generated_unit_span_ = 0u;
-        generated_unit_layout_valid_ = false;
-        return;
+    const std::size_t required = static_cast<std::size_t>(unit_index) + 1u;
+    if (generated_units_.size() < required) {
+        generated_units_.resize(required, nullptr);
+        generated_unit_entries_.resize(required, nullptr);
+        generated_unit_disabled_.resize(required, 0u);
+        generated_unit_address_.resize(required, 0u);
     }
-    if (generated_unit_disabled_[unit_index] == 0u)
-        generated_units_[unit_index] = function;
+    // A poisoned unit stays poisoned: a host/import override registered after
+    // the corpus owns that PC and the fast table must not shadow it.
+    if (generated_unit_disabled_[unit_index] == 0u) generated_units_[unit_index] = function;
     generated_unit_entries_[unit_index] = entry_function;
+    generated_unit_address_[unit_index] = canonical_address;
+
+    // Una unidad puede ser más pequeña que una página: varias funciones
+    // comparten página y la tabla solo puede apuntar a una. Se queda la unidad
+    // que empieza más abajo (la más probable para un PC de esa página); el
+    // resto llega por page_unit_fallback() a la tabla exacta.
+    const std::uint32_t first_page = canonical_address >> kGeneratedUnitPageShift;
+    if (canonical_address > 0xFFFFFFFFu - (unit_span - 1u)) return;
+    const std::uint32_t last_page =
+        (canonical_address + (unit_span - 1u)) >> kGeneratedUnitPageShift;
+    reserve_generated_unit_pages(first_page, last_page);
+    const std::uint32_t base_page = generated_unit_page_base_ >> kGeneratedUnitPageShift;
+    for (std::uint32_t page = first_page;; ++page) {
+        std::uint32_t &slot = generated_unit_pages_[page - base_page];
+        if (slot == 0u) {
+            slot = unit_index + 1u;
+        } else {
+            const std::uint32_t holder = slot - 1u;
+            if (page == first_page && generated_unit_address_[holder] > canonical_address)
+                slot = unit_index + 1u;
+        }
+        if (page == last_page) break;
+    }
 }
 
 bool Runtime::invoke_isolated_aot(std::uint32_t address, AllegrexContext &ctx) {
@@ -462,12 +501,15 @@ void Runtime::register_function(std::uint32_t address, RecompiledFunction functi
     const bool chainable = registered.starts_with("recomp_unit_");
     direct_chainable_[index] = chainable ? function : nullptr;
 
-    if (!chainable && generated_unit_span_ != 0u && c >= generated_unit_base_) {
-        const std::uint32_t unit_delta = c - generated_unit_base_;
-        const std::size_t unit_index = static_cast<std::size_t>(unit_delta / generated_unit_span_);
-        if (unit_index < kGeneratedUnitFastCapacity) {
-            generated_unit_disabled_[unit_index] = 1u;
-            generated_units_[unit_index] = nullptr;
+    if (!chainable && !generated_unit_pages_.empty() && c >= generated_unit_page_base_) {
+        const std::uint32_t page = (c - generated_unit_page_base_) >> kGeneratedUnitPageShift;
+        if (page < generated_unit_pages_.size()) {
+            const std::uint32_t slot = generated_unit_pages_[page];
+            if (slot != 0u) {
+                const std::size_t unit_index = static_cast<std::size_t>(slot - 1u);
+                generated_unit_disabled_[unit_index] = 1u;
+                generated_units_[unit_index] = nullptr;
+            }
         }
     }
 }
@@ -510,18 +552,37 @@ Runtime::RecompiledFunction Runtime::lookup_function(std::uint32_t address) cons
 }
 
 Runtime::RecompiledFunction Runtime::lookup_generated_unit(std::uint32_t address) const noexcept {
-    if (!generated_unit_layout_valid_ || generated_unit_span_ == 0u) return nullptr;
+    if (!generated_unit_layout_valid_ || generated_unit_pages_.empty()) return nullptr;
     const std::uint32_t c = memory_.canonical(address);
-    // Overlay windows can numerically fall inside the dense EBOOT unit table;
+    // Overlay windows can numerically fall inside the dense EBOOT page table;
     // never let a stale/adjacent unit shadow the overlay dispatcher.
     if (!active_overlays_.empty() && active_overlay_id(c) >= 0) return nullptr;
-    if (c < generated_unit_base_) return nullptr;
-    const std::uint32_t delta = c - generated_unit_base_;
-    const std::size_t unit_index = generated_unit_span_ == 16384u
-        ? static_cast<std::size_t>(delta >> 14u)
-        : static_cast<std::size_t>(delta / generated_unit_span_);
-    if (unit_index >= kGeneratedUnitFastCapacity) return nullptr;
-    return generated_units_[unit_index];
+    if (c < generated_unit_page_base_) return nullptr;
+    const std::uint32_t page = (c - generated_unit_page_base_) >> kGeneratedUnitPageShift;
+    if (page >= generated_unit_pages_.size()) return nullptr;
+    const std::uint32_t slot = generated_unit_pages_[page];
+    if (slot == 0u) return nullptr;
+    return generated_units_[static_cast<std::size_t>(slot - 1u)];
+}
+
+void Runtime::page_unit_fallback(std::uint32_t pc, RecompiledFunction page_function) {
+    const RecompiledFunction exact = lookup_function(pc);
+    if (exact != nullptr && exact != page_function) {
+        // Otra unidad (u otro registro exacto) es la dueña de este PC: la
+        // pagina solo daba un candidato.
+        ++generated_unit_page_fallbacks_;
+        exact(*this, cpu_);
+        return;
+    }
+    if (exact == nullptr) {
+        // Nadie reconoce el PC: conserva el diagnostico anterior a la particion
+        // por semillas (entrada interna inexistente).
+        unsupported(pc, 0u, "invalid internal function entry");
+        return;
+    }
+    // exact == page_function: la unidad si es la dueña y ha vuelto al mismo PC
+    // a proposito (jr $ra hacia si misma, redispatch legitimo). Se acepta, como
+    // hacia el dispatcher antes de la tabla de paginas.
 }
 
 const Runtime::FunctionEntry *Runtime::lookup_entry(std::uint32_t address) const noexcept {
@@ -885,12 +946,16 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
             chain_context_invalidated_ = false;
             const std::int32_t dispatch_thread_uid = g_runtime_thread_uid;
             // Most outer dispatches are ordinary AOT PCs.  Resolve those
-            // through the tiny generated-unit table first; the old per-PC
-            // table spans several MiB and an effectively random probe here can
-            // cost a cache/TLB miss at every outer return.  Any unit containing
-            // a host/import override is poisoned at registration and falls
-            // back to exact per-PC dispatch automatically.
+            // through the page table first; the old per-PC table spans several
+            // MiB and an effectively random probe here can cost a cache/TLB miss
+            // at every outer return.  Any unit containing a host/import override
+            // is poisoned at registration and falls back to exact per-PC
+            // dispatch automatically.  With one unit per function seed several
+            // units share a 512-byte page, so the mapped unit is only a
+            // candidate: if it does not recognize the exact PC it returns
+            // untouched and page_unit_fallback() retries the exact table.
             RecompiledFunction function = lookup_generated_unit(before);
+            const bool page_unit = function != nullptr;
             if (function == nullptr) function = lookup_function(before);
             if (function == nullptr) {
                 if (g_miss_hook != nullptr && g_miss_hook(*this, cpu_, before)) continue;
@@ -903,6 +968,8 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
                 g_pre_dispatch_hook(*this, cpu_, before, dispatch_thread_uid);
             try {
                 function(*this, cpu_);
+                if (page_unit && !stopped_ && cpu_.pc == before)
+                    page_unit_fallback(before, function);
             } catch (const Error &e) {
                 const FunctionEntry *function_entry = lookup_entry(before);
                 const std::string name = function_entry != nullptr ? function_entry->name : "unknown";
@@ -941,6 +1008,7 @@ void Runtime::run(std::uint32_t entry, std::uint64_t max_dispatches) {
             std::cerr << "[dispatch-count] executed=" << executed_dispatches
                       << " chained=" << chained_dispatches_
                       << " total=" << (executed_dispatches + chained_dispatches_)
+                      << " page_fallbacks=" << generated_unit_page_fallbacks_
                       << " pc=" << hex32(cpu_.pc) << "\n";
         }
         if (!stopped_ && max_dispatches != 0u)

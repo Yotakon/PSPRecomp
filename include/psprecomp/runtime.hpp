@@ -199,30 +199,31 @@ public:
     [[nodiscard]] bool invoke_chained_call(AllegrexContext &ctx,
                                            GuestMemory::AotFastView *shared_aot_mem = nullptr);
     // Fast path for compile-time-known cross-unit targets.  Automatic AOT knows
-    // the 16 KiB unit index and can avoid the large guest-PC dispatch table.
-    // Units containing an import/HLE/host override fall back to the exact
-    // per-PC chainability path at runtime.
+    // the unit index of every function seed and can avoid the large guest-PC
+    // dispatch table.  Units containing an import/HLE/host override fall back to
+    // the exact per-PC chainability path at runtime.
     [[nodiscard]] bool invoke_chained_unit(AllegrexContext &ctx, std::uint32_t unit_index,
                                            GuestMemory::AotFastView *shared_aot_mem = nullptr);
 
     // compile-time unit chain.  Automatic AOT knows both the target
-    // function symbol and bucket, so the normal path becomes a direct native
-    // call.  LTCG can optimize across that edge and the CPU no longer pays an
-    // indirect function-pointer branch on every fixed cross-unit jump/JAL.
+    // function symbol and its seed unit, so the normal path becomes a direct
+    // native call.  LTCG can optimize across that edge and the CPU no longer
+    // pays an indirect function-pointer branch on every fixed cross-unit
+    // jump/JAL.
     //
     // The one table equality check is intentional: if install_profile() later
-    // overlays an import/HLE/host replacement in that bucket, registration
-    // poisons generated_units_[UnitIndex].  We then fall back to the old exact
-    // path and unwind to outer dispatch instead of bypassing the replacement.
+    // overlays an import/HLE/host replacement in that unit, registration poisons
+    // generated_units_[UnitIndex].  We then fall back to the old exact path and
+    // unwind to outer dispatch instead of bypassing the replacement.
     template <auto Function, std::uint32_t UnitIndex, std::uint16_t DirectEntryId = 0u,
               std::uint32_t DirectTargetPc = 0u>
     [[nodiscard]] PSPRECOMP_RUNTIME_FORCEINLINE bool invoke_chained_direct(
         AllegrexContext &ctx, GuestMemory::AotFastView *shared_aot_mem = nullptr) {
 #if defined(PSPRECOMP_AOT_PRODUCTION_FASTPATHS)
-        if (UnitIndex >= kGeneratedUnitFastCapacity || !generated_unit_layout_valid_) {
+        if (UnitIndex >= generated_units_.size() || !generated_unit_layout_valid_) {
 #else
         if (g_runtime_chain_observers_active ||
-            UnitIndex >= kGeneratedUnitFastCapacity ||
+            UnitIndex >= generated_units_.size() ||
             !generated_unit_layout_valid_) {
 #endif
             if constexpr (DirectTargetPc != 0u) ctx.pc = DirectTargetPc;
@@ -230,11 +231,11 @@ public:
         }
         if (generated_unit_disabled_[UnitIndex] != 0u) {
             // A unit can be poisoned because it contains PSP import stubs while
-            // other exact entries in the same 16 KiB bucket remain ordinary AOT.
+            // other exact entries in the same pages remain ordinary AOT.
             // codegen sends known import targets straight to outer
             // dispatch, so for the remaining fixed targets use the exact per-PC
             // chain table rather than pessimistically abandoning all chaining in
-            // the mixed bucket. Host/HLE overrides are still non-chainable there.
+            // the mixed unit. Host/HLE overrides are still non-chainable there.
             if constexpr (DirectTargetPc != 0u) {
                 ctx.pc = DirectTargetPc;
                 return invoke_chained_call(ctx, shared_aot_mem);
@@ -304,10 +305,19 @@ public:
         return run_starvation_boundary(ctx);
     }
 
+    // Registra una unidad AOT y las páginas de [unit_address, unit_address +
+    // unit_span). El despacho rápido resuelve page = (pc - base) >> 9 a la
+    // unidad; si esa unidad no reconoce el PC exacto (varias funciones por
+    // página con partición por semillas) el dispatcher reintenta la tabla exacta.
     void register_generated_unit(std::uint32_t unit_index, std::uint32_t unit_address,
                                  std::uint32_t unit_span, RecompiledFunction function,
                                  RecompiledEntryFunction entry_function = nullptr);
     [[nodiscard]] std::uint64_t dispatch_work_count() const noexcept { return dispatch_work_count_; }
+    // Outer dispatches whose page-mapped unit did not recognize the exact PC and
+    // had to be retried on the exact per-PC table. Diagnostics only.
+    [[nodiscard]] std::uint64_t generated_unit_page_fallbacks() const noexcept {
+        return generated_unit_page_fallbacks_;
+    }
 
     AllegrexContext &cpu() noexcept;
     const AllegrexContext &cpu() const noexcept;
@@ -351,11 +361,20 @@ private:
 
     static std::string hle_key(std::string_view library, std::uint32_t nid);
     [[nodiscard]] RecompiledFunction lookup_function(std::uint32_t address) const noexcept;
-    // Dense unit lookup for the production outer dispatcher.  Unlike
-    // lookup_function(), this touches a 512-entry table rather than the
-    // multi-megabyte per-PC table when the PC belongs to a clean generated
-    // unit. Host/import-overlapped units are poisoned and return nullptr.
+    // Dense page lookup for the production outer dispatcher.  Unlike
+    // lookup_function(), this touches a 64 KiB page table rather than the
+    // multi-megabyte per-PC table.  The mapped function is a *candidate*: with
+    // one unit per function seed several units can share a page, so a unit that
+    // does not recognize the exact PC returns without touching ctx.pc and the
+    // dispatcher retries the exact per-PC table (page_unit_fallback).
     [[nodiscard]] RecompiledFunction lookup_generated_unit(std::uint32_t address) const noexcept;
+    // Exact-PC retry for a page-resolved unit that did not recognize the PC.
+    // Restores the previous hard error (unsupported internal entry) when the
+    // exact table cannot do better, so diagnostics do not regress.
+    void page_unit_fallback(std::uint32_t pc, RecompiledFunction page_function);
+    // Page bookkeeping for register_generated_unit(): grows/shrinks the
+    // page -> unit table so [first_page, last_page] is addressable.
+    void reserve_generated_unit_pages(std::uint32_t first_page, std::uint32_t last_page);
     [[nodiscard]] const FunctionEntry *lookup_entry(std::uint32_t address) const noexcept;
     // Returns false only when the starvation/preemption hook changed the PSP
     // execution context at this safe boundary.
@@ -385,21 +404,31 @@ private:
     // Same indexing, but null for import wrappers and every other non-unit
     // entry, so chaining can reject them with one array probe.
     std::vector<RecompiledFunction> direct_chainable_;
-    // Dense fixed table for compile-time direct unit chaining. Keeping this in
-    // the Runtime object avoids vector indirections and repeated size loads on
-    // hot generated call edges. Larger corpora fall back to exact PC dispatch
-    // for indices beyond this conservative capacity.
-    static constexpr std::size_t kGeneratedUnitFastCapacity = 512u;
-    std::array<RecompiledFunction, kGeneratedUnitFastCapacity> generated_units_{};
+    // Dense tables for unit dispatch and compile-time direct unit chaining.
+    // One unit per guest function seed (8.5k units for the PES 6 EBOOT alone)
+    // means the old fixed 512-entry window no longer fits, so these are sized by
+    // registration. The tables are indexed by the unit id codegen assigns in
+    // ascending seed order; guest PCs reach them through the page table below.
+    std::vector<RecompiledFunction> generated_units_;
     // Entry-form companion used by dynamic JR/JALR chains so they can share the
     // caller's AotFastView instead of rebuilding RAM pointers/limits each unit.
-    std::array<RecompiledEntryFunction, kGeneratedUnitFastCapacity> generated_unit_entries_{};
+    std::vector<RecompiledEntryFunction> generated_unit_entries_;
     // Consulted only while registering. An overlapping host/import entry poisons
     // the whole unit for the fast path; calls then unwind to exact PC dispatch.
-    std::array<std::uint8_t, kGeneratedUnitFastCapacity> generated_unit_disabled_{};
-    std::uint32_t generated_unit_base_{};
-    std::uint32_t generated_unit_span_{};
+    std::vector<std::uint8_t> generated_unit_disabled_;
+    // First guest address of each unit, used to decide which unit owns a page
+    // when a function seed partition puts several units inside the same page.
+    std::vector<std::uint32_t> generated_unit_address_;
+    // page = (pc - generated_unit_page_base_) >> 9 -> stored unit id + 1, 0 = no
+    // unit here. 512 B de granularidad dejan la tabla en 4 bytes por medio
+    // kilobyte de texto guest (unos 14 KiB para la ventana del EBOOT de PES 6)
+    // y resuelven una pagina completa en una sola carga.
+    static constexpr std::uint32_t kGeneratedUnitPageShift = 9u;
+    std::vector<std::uint32_t> generated_unit_pages_;
+    std::uint32_t generated_unit_page_base_{};
     bool generated_unit_layout_valid_{true};
+    // Diagnostics: dispatches whose page-mapped unit did not recognize the PC.
+    std::uint64_t generated_unit_page_fallbacks_{};
     std::uint32_t direct_base_{};
     std::uint32_t chain_depth_{};
     std::uint32_t chain_depth_limit_{};

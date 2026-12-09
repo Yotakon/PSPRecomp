@@ -27,6 +27,12 @@ The profile boundary is intentional. Optimizations that are valid because of a m
 
 Guest functions are emitted ahead of time as C++ and registered at their guest addresses. Generated units may chain directly when the runtime can prove that the target has not been replaced by an import/HLE/host override. Visibility boundaries materialize cached architectural state before host code or scheduling can inspect or replace the guest context.
 
+`psp_recomp --auto` partitions the executable **one unit per guest function
+seed**: unit `i` is `[seed_i, seed_{i+1})`, and the runtime resolves guest PCs
+through a 512-byte page table with an exact per-PC fallback (several functions
+can share a page). See `docs/AOT_PARTITIONING.md` for the invariants, the
+`auto_codegen_report.json` coverage fields and the measured compile times.
+
 ## Native fast paths
 
 `Runtime::register_native_fast_path(address, callback)` is the extension point for a profile to replace a measured guest leaf without adding title-specific code to `psprecomp_core`. Profile-generated code enters through `Runtime::invoke_native_fast_path()` and falls back to the generated function if no profile callback is registered.

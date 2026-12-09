@@ -181,8 +181,39 @@ static void test_nested_direct_chain_context_guard() {
     psprecomp::set_runtime_thread_identity(-1, "none");
 }
 
-static void test_import_return_context_guard() {
-    psprecomp::set_runtime_thread_identity(5, "UmdStreamThread");
+// Con una unidad por funcion varias unidades comparten la misma pagina de 512
+// B: el mapa de paginas solo puede apuntar a una. El despacho de un PC de otra
+// unidad de esa pagina debe salir de la unidad equivocada (sin tocar ctx.pc) y
+// resolverse por la tabla exacta por PC, sin regresion de diagnostico.
+static std::uint32_t page_unit_a_calls = 0u;
+static std::uint32_t page_unit_b_calls = 0u;
+static void page_unit_a(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+    ++page_unit_a_calls;
+    if (ctx.pc != 0x08804000u) return;  // PC ajeno: salir sin tocarlo
+    ctx.pc = 0x08805000u;
+}
+static void page_unit_b(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+    ++page_unit_b_calls;
+    ctx.pc = 0x08805000u;
+}
+static void test_generated_unit_page_fallback() {
+    psprecomp::Runtime runtime;
+    page_unit_a_calls = 0u;
+    page_unit_b_calls = 0u;
+    // Spans distintos en la misma pagina: el "layout mixto" ya no desactiva la
+    // tabla densa, y la unidad 0 se queda la pagina por empezar mas abajo.
+    runtime.register_generated_unit(0u, 0x08804000u, 0x100u, &page_unit_a);
+    runtime.register_generated_unit(1u, 0x08804100u, 0x40u, &page_unit_b);
+    runtime.register_function(0x08804000u, &page_unit_a, "recomp_unit_0000");
+    runtime.register_function(0x08804100u, &page_unit_b, "recomp_unit_0001");
+    runtime.run(0x08804100u, 1u);
+    require(page_unit_a_calls == 1u && page_unit_b_calls == 1u,
+            "Page-mapped dispatch did not fall back to the exact per-PC entry");
+    require(runtime.generated_unit_page_fallbacks() == 1u,
+            "Page-mapped dispatch did not account its exact-PC fallback");
+}
+
+static void test_import_return_context_guard() {    psprecomp::set_runtime_thread_identity(5, "UmdStreamThread");
     const auto worker_context = psprecomp::capture_runtime_execution_context();
     require(psprecomp::runtime_execution_context_matches(worker_context),
             "Fresh import execution-context token did not match");
@@ -881,12 +912,16 @@ static void test_automatic_cross_unit_tail_chaining() {
     std::filesystem::create_directories(root);
     const auto elf_path = root / "cross_unit_tail.elf";
     const auto generated_dir = root / "generated";
+    const auto seeds_path = root / "seeds.csv";
     const auto bytes = make_cross_unit_branch_test_elf();
     { std::ofstream out(elf_path, std::ios::binary); out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())); }
+    // Con particion por semillas, la frontera de unidad la marca una semilla:
+    // 0x08804040 es destino de salto y ahora tambien semilla extra.
+    { std::ofstream out(seeds_path); out << "0x08804000\n0x08804040\n"; }
 
     const std::filesystem::path codegen_path = PSPRECOMP_CODEGEN_PATH;
     const std::string command = shell_quote(codegen_path) + " " + shell_quote(elf_path) +
-        " --auto " + shell_quote(generated_dir) + " 0x08804000 64";
+        " --auto " + shell_quote(generated_dir) + " 0x08804000 64 " + shell_quote(seeds_path);
     require(std::system(shell_command(command).c_str()) == 0,
             "psp_recomp cross-unit tail fixture generation failed");
     require(std::filesystem::exists(generated_dir / "generated_unit_0000.cpp"),
@@ -912,10 +947,15 @@ static void test_automatic_cross_unit_tail_chaining() {
     require(text.find("AotHotRegisterCache") == std::string::npos &&
             text.find("hot_regs") == std::string::npos,
             "Generated unit still carries the removed hot-register cache");
-    require(text.find("#include \"generated_units.hpp\"") != std::string::npos,
-            "Automatic codegen did not include cross-unit native declarations");
-    require(text.find("runtime.register_generated_unit(0u, 0x08804000u, 64u, &recomp_unit_0000, &recomp_unit_0000_entry);") != std::string::npos,
-            "Automatic codegen did not register the dense generated-unit fast table");
+    // Cada unidad declara localmente solo sus destinos; el encabezado completo
+    // con una declaracion por unidad ya no se incluye (coste fijo por TU).
+    require(text.find("void recomp_unit_0001_entry(Runtime &, AllegrexContext &, std::uint16_t, GuestMemory::AotFastView &);") != std::string::npos,
+            "Automatic codegen did not declare the cross-unit native target");
+    require(text.find("#include \"generated_units.hpp\"") == std::string::npos,
+            "Generated unit still includes the whole unit declaration header");
+    require(text.find("runtime.register_generated_unit(0u, 0x08804000u, ") != std::string::npos &&
+            text.find(", &recomp_unit_0000, &recomp_unit_0000_entry);") != std::string::npos,
+            "Automatic codegen did not register the generated-unit page table");
     std::filesystem::remove_all(root);
 #endif
 }
@@ -981,6 +1021,7 @@ int main() {
         test_import_return_context_guard();
         test_chained_call_context_guard();
         test_nested_direct_chain_context_guard();
+        test_generated_unit_page_fallback();
 
         psprecomp::GuestMemory mem;
         mem.store32(0x08800000u, 0x12345678u);
