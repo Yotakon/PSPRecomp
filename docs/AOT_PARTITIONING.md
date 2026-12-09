@@ -70,6 +70,15 @@ cubierto: el span no reclama datos.
   tampoco existe alli informa "invalid internal function entry"). Contador de
   diagnostico: `Runtime::generated_unit_page_fallbacks()`, que tambien sale en
   `PSPRECOMP_REPORT_DISPATCH=1` como `page_fallbacks=`.
+
+  Medido sobre el corpus del EBOOT: 93,6% de las unidades mide menos de una
+  pagina (span mediano 40 B) y solo el **43,6% de las 100.485 entradas** cae en
+  la unidad dueña de su pagina; el otro 56,4% pasa por el respaldo exacto. Es el
+  compromiso de la granularidad de 512 B con una unidad por funcion: el despacho
+  sigue siendo correcto (el respaldo ya existia) pero ese 56% paga sonda de
+  pagina + sonda exacta. Si el despacho exterior mide peor que con buckets de
+  8 KB, el siguiente paso natural es un indice de dos niveles (pagina -> tramo de
+  la lista ordenada de unidades de esa pagina) o bajar la granularidad a 64 B.
 - `invoke_chained_call` / `invoke_chained_unit` / `invoke_chained_direct`
   resuelven por pagina (o por id de unidad en el caso compile-time) y mantienen
   el camino exacto por PC como respaldo. El despacho por overlay `(overlay_id,
